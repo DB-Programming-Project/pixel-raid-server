@@ -26,7 +26,7 @@ npm.cmd test
 
 ## B 서버 로컬 연동
 
-1. `room:join` → `lobby:ready` → 방장 `game:start`. 접속 중인 4명이 준비하면 모두 Lv.1, 무직, 무장비로 바로 1-1에 진입합니다.
+1. `room:join` → `lobby:ready` → 방장 `game:start`. 접속 중인 4명이 준비하면 모두 Lv.1, 무직, 무장비로 바로 1-1에 진입합니다. 방 생성 후 방장이 아직 소켓으로 입장하지 않았다면 30초간 방장 자리를 예약합니다. 시간이 지나면 먼저 들어온 참가자가 방장을 맡습니다.
 2. `stage:start`와 `game:snapshot`의 `attemptId`를 사용합니다. `input:move`, `input:attack`, `input:cast`에 시도 ID와 플레이어별 증가하는 정수 `seq`를 전달합니다.
 3. `chest:open`에 현재 `attemptId`를 전달합니다. 1-1~1-4에서 상자당 한 명에게 아직 배정되지 않은 직업을 지급하고, 1-5~1-9에서는 레이드 인벤토리에 무기 1개를 지급합니다. `loot:result`의 `recipientId`는 실제 수령자입니다. 장착은 본인 인벤토리의 `inventoryId`로 `loot:equip`을 호출합니다.
 4. 1-10, 2-10, 3-10, 4-10에서는 4명이 레벨업하며 개인별 `player:levelup`에서 증강 후보 3개를 받습니다. `card:pick`에 현재 `attemptId`와 후보 `index`를 전달합니다. 새 일반 스킬을 배우면 Q/W/E 중 하나, 궁극기를 배우면 R을 `slot`으로 전달합니다. 스킬 강화에는 슬롯을 생략합니다. 이미 사용 중인 슬롯의 스킬은 보유 목록에 남고 슬롯만 해제됩니다. 본인 스킬은 `skill:changed`와 재접속 스냅샷으로 받습니다. 보상 및 카드 선택 완료 후 방장이 `portal:enter`로 진행합니다. 전멸 후에는 네 명이 접속한 상태에서 방장이 `stage:retry`로 같은 스테이지를 다시 시작합니다. 두 요청 모두 현재 `attemptId`를 받습니다.

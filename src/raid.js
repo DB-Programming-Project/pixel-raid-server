@@ -14,7 +14,10 @@ export function createRaid(io, storage, { random = Math.random, reconnectMs = 30
   const rooms = new Map();
   const membership = new Map();
   const emit = (room, event, payload) => io.to(room.id).emit(event, payload);
-  const allReady = room => room.members.size === 4 &&
+  const maxMembers = 4;
+  const hasReservedHost = room => !room.members.has(room.host);
+  const occupiedSeats = room => room.members.size + Number(hasReservedHost(room));
+  const allReady = room => room.members.size === maxMembers &&
     [...room.members.values()].every(member => member.ready && member.socketId);
   const broadcast = room => emit(room, 'room:state', {
     roomId: room.id, status: room.status === 'waiting' && allReady(room) ? 'ready' : room.status, hostUserId: room.host, members: [...room.members.values()].map(waiting),
@@ -110,8 +113,9 @@ export function createRaid(io, storage, { random = Math.random, reconnectMs = 30
     p.socketId = null;
     if (room.status === 'waiting') {
       room.members.delete(p.userId);
-      if (!room.members.size) closeRoom(room);
-      else {
+      if (!room.members.size) {
+        if (room.host === p.userId) closeRoom(room);
+      } else {
         if (room.host === p.userId) room.host = room.members.keys().next().value;
         broadcast(room);
       }
@@ -148,7 +152,14 @@ export function createRaid(io, storage, { random = Math.random, reconnectMs = 30
   const timer = setInterval(() => {
     const now = Date.now();
     for (const room of rooms.values()) {
-      if (room.status === 'waiting' && !room.members.size && now - room.createdAt > 30_000) closeRoom(room);
+      if (room.status === 'waiting' && hasReservedHost(room) && now - room.createdAt > 30_000) {
+        if (!room.members.size) closeRoom(room);
+        else {
+          if (membership.get(room.host) === room.id) membership.delete(room.host);
+          room.host = room.members.keys().next().value;
+          broadcast(room);
+        }
+      }
       if (room.status !== 'playing') continue;
       if (room.phase === 'ending') {
         if (room.retryAt && now >= room.retryAt) {
@@ -222,7 +233,8 @@ export function createRaid(io, storage, { random = Math.random, reconnectMs = 30
         return error('UNAUTHORIZED', '게임을 시작할 때 사용한 토큰으로 다시 연결하세요.');
       }
       if (!p) {
-        if (room.members.size >= 4) return error('ROOM_FULL', '방이 가득 찼습니다.');
+        const hasHostSeat = userId === room.host && hasReservedHost(room);
+        if (occupiedSeats(room) >= maxMembers && !hasHostSeat) return error('ROOM_FULL', '방이 가득 찼습니다.');
         p = { userId, nickname, classId: null, ready: false, weapon: null };
         room.members.set(userId, p);
       }
@@ -296,7 +308,8 @@ export function createRaid(io, storage, { random = Math.random, reconnectMs = 30
             restoreLobby();
             return error('STAGE_DRAFT', '첫 스테이지가 아직 발행되지 않았습니다.');
           }
-          room.runId = await storage.startRun(room.id, [...room.members.values()].map(waiting), room.host);
+          const players = [p, ...[...room.members.values()].filter(member => member !== p)];
+          room.runId = await storage.startRun(room.id, players.map(waiting), room.host);
         } catch (err) {
           restoreLobby();
           throw err;
@@ -527,9 +540,9 @@ export function createRaid(io, storage, { random = Math.random, reconnectMs = 30
 
   return {
     stop: () => clearInterval(timer),
-    list: () => [...rooms.values()].filter(r => r.status === 'waiting' && r.members.size < 4).map(r => ({
+    list: () => [...rooms.values()].filter(r => r.status === 'waiting' && occupiedSeats(r) < maxMembers).map(r => ({
       roomId: r.id, title: r.title, hostNickname: r.members.get(r.host)?.nickname ?? r.hostNickname,
-      members: r.members.size, maxMembers: 4, classes: [...r.members.values()].map(p => p.classId).filter(Boolean),
+      members: occupiedSeats(r), maxMembers, classes: [...r.members.values()].map(p => p.classId).filter(Boolean),
       createdAt: new Date(r.createdAt).toISOString(),
     })),
     async create(user, title) {

@@ -11,7 +11,7 @@ import { createMysqlStorage, mysqlConnectionOptions } from '../src/mysql-storage
 
 const ack = (client, event, data = {}) => client.timeout(2500).emitWithAck(event, data);
 
-async function playRaid({ storage, userIds, lastStage = 40, retryProbe = false, slotProbe = false, projectileProbe = false }) {
+async function playRaid({ storage, userIds, lastStage = 40, retryProbe = false, slotProbe = false, projectileProbe = false, hostSeatProbe = false }) {
   const secret = 'local-test-secret';
   const tokens = new Map();
   const token = id => {
@@ -40,6 +40,23 @@ async function playRaid({ storage, userIds, lastStage = 40, retryProbe = false, 
     assert.equal(response.status, 201);
     const { data: { roomId } } = await response.json();
     const group = await Promise.all(userIds.map(id => connect(id)));
+    if (hostSeatProbe) {
+      const listed = await fetch(url + '/api/rooms', { headers: { Authorization: 'Bearer ' + token(userIds[0]) } });
+      const { data: { rooms } } = await listed.json();
+      assert.equal(rooms.find(room => room.roomId === roomId).members, 1);
+      assert.equal((await ack(group[1], 'room:join', { roomId })).ok, true);
+      assert.equal((await ack(group[1], 'room:leave')).ok, true);
+      for (const guest of group.slice(1)) {
+        assert.equal((await ack(guest, 'room:join', { roomId })).ok, true);
+      }
+      const extra = await connect([1, 2, 3, 4, 5].find(id => !userIds.includes(id)));
+      assert.equal((await ack(extra, 'room:join', { roomId })).error.code, 'ROOM_FULL');
+      assert.equal((await ack(group[0], 'room:join', { roomId })).ok, true);
+      for (const client of group) assert.equal((await ack(client, 'lobby:ready', { ready: true })).ok, true);
+      assert.equal((await ack(group[0], 'game:start')).ok, true);
+      assert.equal([...server.storage.runs.values()][0].players[0].userId, userIds[0]);
+      return;
+    }
     for (let i = 0; i < group.length; i++) {
       assert.equal((await ack(group[i], 'room:join', { roomId })).ok, true);
       if (i < 3) assert.equal((await ack(group[i], 'lobby:ready', { ready: true })).ok, true);
@@ -272,6 +289,10 @@ test('skill slots can be moved and cleared in rewards and restored on reconnect'
 
 test('four players learn and fire projectile skills in the next tier', { timeout: 125_000 }, async () => {
   await playRaid({ userIds: [1, 2, 3, 4], lastStage: 11, projectileProbe: true });
+});
+
+test('room creation reserves a seat for a host who joins last', { timeout: 10_000 }, async () => {
+  await playRaid({ userIds: [1, 2, 3, 4], hostSeatProbe: true });
 });
 
 const mysqlTestEnabled = process.env.DB_TEST_USER_IDS !== undefined;
