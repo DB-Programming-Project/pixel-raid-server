@@ -1,0 +1,554 @@
+import { randomUUID } from 'node:crypto';
+import { beginBoss, castBossSkill, center, damageBoss, distance, isBossStage, lastPlayableStage, resetStage, tick } from './combat.js';
+import { augmentOptions, classes, starterSkills } from './skills.js';
+import { activateBarrier, coopState, inputCombo, startCombo, updateCoop } from './coop.js';
+
+const error = (code, message) => ({ ok: false, error: { code, message } });
+const waiting = p => ({ userId: p.userId, nickname: p.nickname, classId: p.classId, ready: p.ready, weapon: p.weapon });
+const point = (x, y) => Number.isInteger(x) && Number.isInteger(y) && x >= 0 && x <= 1600 && y >= 0 && y <= 1100;
+const invalid = () => error('INVALID_STATE', '지금은 할 수 없는 행동입니다.');
+const tooFar = () => error('TOO_FAR', '대상에 더 가까이 이동하세요.');
+const ok = { ok: true };
+
+export function createRaid(io, storage, { random = Math.random, reconnectMs = 30_000 } = {}) {
+  const rooms = new Map();
+  const membership = new Map();
+  const emit = (room, event, payload) => io.to(room.id).emit(event, payload);
+  const allReady = room => room.members.size === 4 &&
+    [...room.members.values()].every(member => member.ready && member.socketId);
+  const broadcast = room => emit(room, 'room:state', {
+    roomId: room.id, status: room.status === 'waiting' && allReady(room) ? 'ready' : room.status, hostUserId: room.host, members: [...room.members.values()].map(waiting),
+  });
+  const active = room => [...room.members.values()].filter(p => !p.left && p.hp > 0);
+
+  function prepareAugments(room) {
+    if (room.phase !== 'cleared' || !isBossStage(room.stage) || room.reward) return;
+    room.reward = { kind: 'AUGMENT' };
+    for (const member of room.members.values()) {
+      member.level++;
+      member.cards = augmentOptions(member);
+    }
+  }
+
+  function transition(room) {
+    if (room.phase !== 'loot' || !room.reward) return;
+    if (isBossStage(room.stage) && storage.saveBossClear && !room.bossClearSaved) {
+      if (room.pendingReward || Date.now() < (room.bossSaveRetryAt ?? 0)) return;
+      room.pendingReward = true;
+      storage.saveBossClear(room.runId, room.stage, [...room.members.values()]).then(() => {
+        room.bossClearSaved = true;
+      }).catch(err => {
+        room.bossSaveRetryAt = Date.now() + 1000;
+        console.error('saveBossClear failed', err);
+      }).finally(() => {
+        room.pendingReward = false;
+      });
+      return;
+    }
+    if (isBossStage(room.stage) && !room.augmentsAnnounced) {
+      room.augmentsAnnounced = true;
+      for (const member of room.members.values()) {
+        if (member.socketId) io.to(member.socketId).emit('player:levelup', { level: member.level, cards: member.cards });
+      }
+    }
+    if ([...room.members.values()].some(p => p.cards)) return;
+    room.phase = 'portal';
+    emit(room, 'portal:open', { ...center, nextStage: room.stage + 1 });
+  }
+
+  function startStage(room, attemptNo = 1) {
+    room.attemptNo = attemptNo;
+    room.failedAttemptSaved = false;
+    room.failSaveRetryAt = 0;
+    resetStage(room);
+    room.bossClearSaved = false;
+    room.bossSaveRetryAt = 0;
+    room.augmentsAnnounced = false;
+    for (const member of room.members.values()) {
+      member.cards = null;
+      member.augmentChoice = null;
+    }
+    room.attemptId = randomUUID();
+    emit(room, 'stage:start', { ...beginBoss(room), attemptId: room.attemptId });
+  }
+
+  async function finish(room, result) {
+    if (room.phase === 'ending' || room.status === 'closed') return;
+    room.phase = 'ending';
+    room.result = result;
+    try {
+      await storage.finishRun({
+        runId: room.runId, result, maxStage: room.stage, endedAt: new Date().toISOString(), stages: room.stages,
+        players: [...room.members.values()].map(p => ({
+          userId: p.userId, classId: p.classId, finalLevel: p.level, totalDamage: p.totalDamage,
+          deaths: p.deaths, builds: p.builds,
+        })),
+      });
+    } catch (err) {
+      room.retryAt = Date.now() + 1000;
+      console.error('finishRun failed', err);
+      return;
+    }
+    emit(room, 'game:over', { runId: room.runId, result, maxStage: room.stage });
+    closeRoom(room);
+  }
+
+  function closeRoom(room) {
+    room.status = 'closed';
+    rooms.delete(room.id);
+    for (const p of room.members.values()) {
+      if (membership.get(p.userId) === room.id) membership.delete(p.userId);
+    }
+    if (membership.get(room.host) === room.id) membership.delete(room.host);
+    io.in(room.id).socketsLeave(room.id);
+    Promise.resolve().then(() => storage.closeRoom(room.id)).catch(err => console.error('closeRoom failed', err));
+  }
+
+  function leave(room, p) {
+    if (room.pendingReward || [...room.members.values()].some(member => member.augmentPending) || room.phase === 'starting') return invalid();
+    if (membership.get(p.userId) === room.id) membership.delete(p.userId);
+    p.socketId = null;
+    if (room.status === 'waiting') {
+      room.members.delete(p.userId);
+      if (!room.members.size) closeRoom(room);
+      else {
+        if (room.host === p.userId) room.host = room.members.keys().next().value;
+        broadcast(room);
+      }
+    } else {
+      p.left = true;
+      p.hp = 0;
+      void finish(room, 'quit');
+    }
+    return ok;
+  }
+
+  function snapshot(room) {
+    const boss = room.boss;
+    const players = [...room.members.values()].filter(p => !p.left);
+    for (const recipient of players) {
+      if (!recipient.socketId) continue;
+      io.to(recipient.socketId).emit('game:snapshot', {
+        attemptId: room.attemptId, stage: room.stage, phase: room.phase, reward: room.reward, tick: room.tick, t: room.tick / 20,
+        players: players.map(p => ({
+          id: p.userId, classId: p.classId, x: Math.round(p.x), y: Math.round(p.y), face: p.face,
+          hp: Math.round(p.hp), maxHp: p.maxHp, lv: p.level,
+          anim: p.hp === 0 ? 'dead' : p.target ? 'walk' : 'idle',
+          buffs: p.buffs, ...(p === recipient ? { lastInputSeq: p.seq, skills: p.skills, cards: room.augmentsAnnounced ? p.cards ?? null : null, weapon: p.weapon, inventory: p.inventory, mp: p.mp === null ? null : Math.round(p.mp),
+            cd: Object.fromEntries(p.skills.filter(skill => skill.slot).map(skill => [skill.slot, p.cd[skill.skillId] ?? 0])) } : {}),
+        })),
+        boss: boss && { x: Math.round(boss.x), y: Math.round(boss.y), hp: boss.hp, maxHp: boss.maxHp,
+          monsterId: room.stage, isBoss: isBossStage(room.stage), dir: boss.dir, state: boss.state, anim: boss.anim, stun: Math.max(0, (boss.stunUntil ?? 0) - boss.elapsed), slow: Math.max(0, (boss.slowUntil ?? 0) - boss.elapsed), dots: [] },
+        coop: coopState(room),
+        objects: [],
+      });
+    }
+  }
+
+  const timer = setInterval(() => {
+    const now = Date.now();
+    for (const room of rooms.values()) {
+      if (room.status === 'waiting' && !room.members.size && now - room.createdAt > 30_000) closeRoom(room);
+      if (room.status !== 'playing') continue;
+      if (room.phase === 'ending') {
+        if (room.retryAt && now >= room.retryAt) {
+          room.retryAt = 0;
+          room.phase = 'retrying';
+          void finish(room, room.result);
+        }
+        continue;
+      }
+      for (const p of room.members.values()) {
+        if (!p.left && !p.socketId && p.expires <= now) leave(room, p);
+        if (room.status === 'closed' || room.phase === 'ending') break;
+      }
+      if (room.status === 'closed' || room.phase === 'ending') continue;
+      tick(room, 0.05, (event, payload) => emit(room, event, payload), random);
+      updateCoop(room, (event, payload) => emit(room, event, payload));
+      prepareAugments(room);
+      transition(room);
+      if (room.phase === 'combat' && !active(room).length) {
+        room.phase = 'failed';
+        emit(room, 'stage:failed', { attemptId: room.attemptId, stage: room.stage });
+      }
+      if (room.phase === 'failed' && storage.failAttempt && !room.failedAttemptSaved &&
+          !room.pendingReward && now >= room.failSaveRetryAt) {
+        room.pendingReward = true;
+        storage.failAttempt(room.runId, room.stage, room.attemptNo).then(() => {
+          room.failedAttemptSaved = true;
+        }).catch(err => {
+          room.failSaveRetryAt = Date.now() + 1000;
+          console.error('failAttempt failed', err);
+        }).finally(() => {
+          room.pendingReward = false;
+        });
+      }
+      snapshot(room);
+    }
+  }, 50).unref();
+
+  io.on('connection', socket => {
+    const { userId, nickname } = socket.data.user;
+    const { tokenFingerprint } = socket.data;
+    const roomForUser = () => rooms.get(membership.get(userId));
+    const playerFor = room => room?.members.get(userId);
+    const bind = (name, handler, input = false) => {
+      socket.on(name, async (data, ack) => {
+        if (typeof data === 'function') { ack = data; data = {}; }
+        try {
+          const result = await handler(data ?? {});
+          if (!result) return;
+          if (!input && typeof ack === 'function') ack(result);
+          else if (!result.ok) socket.emit('error', { ...result.error, event: name });
+        } catch (err) {
+          console.error(name, err);
+          const failure = error('SERVER_ERROR', '서버 오류가 발생했습니다.');
+          if (!input && typeof ack === 'function') ack(failure);
+          else socket.emit('error', { ...failure.error, event: name });
+        }
+      });
+    };
+
+    bind('room:join', ({ roomId }) => {
+      const room = rooms.get(roomId);
+      if (!room) return error('NOT_FOUND', '방을 찾을 수 없습니다.');
+      if (room.status === 'starting') return invalid();
+      if (roomForUser() && roomForUser() !== room) return invalid();
+      let p = playerFor(room);
+      if (room.status === 'playing' && (!p || p.left || (!p.socketId && p.expires <= Date.now()))) {
+        return error('ROOM_PLAYING', '이미 게임 중입니다.');
+      }
+      if (room.status === 'playing' && p.tokenFingerprint !== tokenFingerprint) {
+        return error('UNAUTHORIZED', '게임을 시작할 때 사용한 토큰으로 다시 연결하세요.');
+      }
+      if (!p) {
+        if (room.members.size >= 4) return error('ROOM_FULL', '방이 가득 찼습니다.');
+        p = { userId, nickname, classId: null, ready: false, weapon: null };
+        room.members.set(userId, p);
+      }
+      const previous = p.socketId;
+      p.socketId = socket.id;
+      p.tokenFingerprint = tokenFingerprint;
+      if (previous && previous !== socket.id) io.sockets.sockets.get(previous)?.disconnect(true);
+      membership.set(userId, roomId);
+      socket.join(roomId);
+      broadcast(room);
+      if (room.status === 'playing') {
+        snapshot(room);
+        if (p.cards && room.augmentsAnnounced) socket.emit('player:levelup', { level: p.level, cards: p.cards });
+        if (room.phase === 'loot' && room.chest) {
+          socket.emit('chest:spawn', room.chest);
+          if (room.reward) socket.emit('loot:result', room.reward);
+        }
+        if (room.phase === 'portal') socket.emit('portal:open', { ...center, nextStage: room.stage + 1 });
+        return { ok: true, data: { attemptId: room.attemptId, nextSeq: p.seq + 1 } };
+      }
+      return ok;
+    });
+
+    function action(name, handler, input = false) {
+      bind(name, data => {
+        const room = roomForUser();
+        const p = playerFor(room);
+        if (!p || p.socketId !== socket.id || p.left || ['starting', 'ending'].includes(room.phase)) return invalid();
+        if (input) {
+          if (data.attemptId !== room.attemptId || !Number.isSafeInteger(data.seq) || data.seq <= p.seq) {
+            return error('STALE_INPUT', '시도 ID와 입력 순서를 확인하세요.');
+          }
+          const now = Date.now();
+          p.inputs = (p.inputs ?? []).filter(t => now - t < 1000);
+          if (p.inputs.length >= 30) return;
+          p.inputs.push(now);
+          p.seq = data.seq;
+        }
+        return handler(room, p, data);
+      }, input);
+    }
+
+    action('room:leave', (room, p) => {
+      if (room.status !== 'waiting') return invalid();
+      const result = leave(room, p);
+      if (result.ok) socket.leave(room.id);
+      return result;
+    });
+    action('lobby:ready', (room, p, { ready }) => {
+      if (room.status !== 'waiting') return invalid();
+      if (typeof ready !== 'boolean') return error('BAD_REQUEST', '준비 상태를 확인하세요.');
+      p.ready = ready;
+      broadcast(room);
+      return ok;
+    });
+    action('game:start', async (room, p) => {
+      if (room.status === 'waiting') {
+        if (!allReady(room)) return error('NOT_READY', '전원이 준비해야 합니다.');
+        if (room.host !== userId) return error('FORBIDDEN', '방장이 시작할 수 있습니다.');
+        room.status = 'starting';
+        room.phase = 'starting';
+        const restoreLobby = () => {
+          room.status = 'waiting';
+          room.phase = null;
+          for (const member of room.members.values()) {
+            if (!member.socketId) leave(room, member);
+          }
+        };
+        try {
+          if (storage.isStageAvailable && !(await storage.isStageAvailable(1))) {
+            restoreLobby();
+            return error('STAGE_DRAFT', '첫 스테이지가 아직 발행되지 않았습니다.');
+          }
+          room.runId = await storage.startRun(room.id, [...room.members.values()].map(waiting), room.host);
+        } catch (err) {
+          restoreLobby();
+          throw err;
+        }
+        room.status = 'playing';
+        for (const member of room.members.values()) {
+          Object.assign(member, { level: 1, totalDamage: 0, deaths: 0, maxHp: 100, inventory: [],
+            mp: null, face: 1, cd: {}, skills: [],
+            buffs: {}, attackCd: 0, builds: [] });
+        }
+        startStage(room);
+        broadcast(room);
+        return ok;
+      }
+      return invalid();
+    });
+    action('stage:retry', async (room, p, { attemptId }) => {
+      if (room.pendingReward || room.host !== p.userId || room.phase !== 'failed' || attemptId !== room.attemptId ||
+          [...room.members.values()].some(member => !member.socketId || member.left)) return invalid();
+      const attemptNo = room.attemptNo + 1;
+      room.pendingReward = true;
+      try {
+        await storage.advanceRun?.(room.runId, room.stage, attemptNo);
+        startStage(room, attemptNo);
+      } finally {
+        room.pendingReward = false;
+      }
+      return ok;
+    });
+    action('input:move', (room, p, { x, y }) => {
+      if (room.status === 'playing' && p.hp && point(x, y)) {
+        p.target = { x: Math.max(40, Math.min(1560, x)), y: Math.max(80, Math.min(1060, y)) };
+      }
+    }, true);
+    action('input:attack', (room, p, { aimX, aimY }) => {
+      if (!p.hp || room.phase !== 'combat' || p.attackCd > 0 || !point(aimX, aimY)) return;
+      p.attackCd = 0.45;
+      const aim = { x: aimX, y: aimY };
+      const range = ['mage', 'archer'].includes(p.classId) ? 460 : 160;
+      const hit = { damage: p.classId ? 42 : 21, range };
+      const send = (event, data) => emit(room, event, data);
+      damageBoss(room, p, aim, hit, send, random);
+      if (p.classId === null) damageBoss(room, p, aim, hit, send, random);
+      prepareAugments(room);
+    }, true);
+    action('input:cast', (room, p, { slot, aimX, aimY }) => {
+      if (!p.hp || room.phase !== 'combat' || !p.classId) return invalid();
+      if (!['Q', 'W', 'E', 'R'].includes(slot) || !point(aimX, aimY)) {
+        return error('BAD_REQUEST', '스킬 슬롯과 조준 좌표를 확인하세요.');
+      }
+      const owned = p.skills.find(skill => skill.slot === slot);
+      if (!owned) return error('SKILL_NOT_EQUIPPED', '해당 슬롯에 장착된 스킬이 없습니다.');
+      const spec = classes[p.classId].find(skill => skill.id === owned.skillId);
+      if (p.cd[spec.id] > 0) return error('COOLDOWN', '재사용 대기 중입니다.');
+      if (spec.mana && p.mp < spec.mana) return error('NO_MANA', '마나가 부족합니다.');
+      const send = (event, data) => emit(room, event, data);
+      if (spec.barrier && !activateBarrier(room, p, send)) return invalid();
+      p.cd[spec.id] = Math.max(0.1, spec.cooldown * (1 - (p.weapon?.cdr ?? 0) / 100));
+      if (spec.mana) p.mp -= spec.mana;
+      emit(room, 'fx:cast', { userId, skillId: spec.code, skillDefId: spec.id, slot, skillLevel: owned.skillLevel,
+        evolved: false, x: p.x, y: p.y, aimX, aimY });
+      if (!spec.barrier) castBossSkill(room, p, { x: aimX, y: aimY }, spec, owned.skillLevel, send, random);
+      prepareAugments(room);
+    }, true);
+
+    action('combo_start', (room, p) => {
+      if (!p.hp || !startCombo(room, randomUUID(), (event, data) => emit(room, event, data))) return invalid();
+    }, true);
+    action('combo_input', (room, p, data) => {
+      const code = inputCombo(room, p, data, (event, payload) => emit(room, event, payload));
+      if (code) return error(code, '협동 필살기 상태와 입력 순서를 확인하세요.');
+      prepareAugments(room);
+    }, true);
+    action('card:pick', async (room, p, { attemptId, index, slot }) => {
+      if (attemptId !== room.attemptId) return invalid();
+      if (p.augmentChoice) {
+        const { selectedIndex, selectedSlot } = p.augmentChoice;
+        return index === selectedIndex && slot === selectedSlot
+          ? { ok: true, data: p.augmentChoice.skill }
+          : error('ALREADY_SELECTED', '이미 증강을 선택했습니다.');
+      }
+      if (room.phase !== 'loot' || !p.cards || p.augmentPending ||
+          (storage.saveBossClear && !room.bossClearSaved)) return invalid();
+      if (!Number.isInteger(index) || !p.cards[index]) return error('BAD_REQUEST', '카드 번호를 확인하세요.');
+      const card = p.cards[index];
+      const skills = p.skills.map(owned => ({ ...owned }));
+      let skill = skills.find(owned => owned.skillId === card.skillId);
+      if (card.kind === 'LEARN') {
+        if (!card.slots.includes(slot)) return error('SLOT_INVALID', '스킬에 맞는 슬롯을 선택하세요.');
+        const replaced = skills.find(owned => owned.slot === slot);
+        if (replaced) replaced.slot = null;
+        skill = { skillId: card.skillId, skillLevel: 1, slot, isEvolved: false };
+        skills.push(skill);
+      } else {
+        if (slot !== undefined) return error('SLOT_INVALID', '강화에는 슬롯을 지정하지 않습니다.');
+        skill.skillLevel = card.skillLevel;
+      }
+      p.augmentPending = true;
+      try {
+        await storage.saveAugmentChoice?.({ runId: room.runId, stage: room.stage, userId,
+          optionNo: index + 1, skill });
+      } finally {
+        p.augmentPending = false;
+      }
+      p.skills = skills;
+      p.augmentChoice = { selectedIndex: index, selectedSlot: slot, skill: { ...skill } };
+      p.builds.push(p.augmentChoice.skill);
+      p.cards = null;
+      socket.emit('skill:changed', { skills: p.skills });
+      transition(room);
+      return { ok: true, data: p.augmentChoice.skill };
+    });
+    action('skill:slot', async (room, p, { attemptId, skillId, slot }) => {
+      if (attemptId !== room.attemptId || room.pendingReward || p.augmentPending ||
+          !['loot', 'portal'].includes(room.phase)) return invalid();
+      if (typeof skillId !== 'number' || !Number.isSafeInteger(skillId)) {
+        return error('BAD_REQUEST', '스킬 ID를 확인하세요.');
+      }
+      const skills = p.skills.map(owned => ({ ...owned }));
+      const skill = skills.find(owned => owned.skillId === skillId);
+      if (!skill) return error('SKILL_NOT_FOUND', '보유한 스킬을 선택하세요.');
+      const spec = classes[p.classId].find(candidate => candidate.id === skillId);
+      const slots = spec.ultimate ? ['R'] : ['Q', 'W', 'E'];
+      if (slot !== null && !slots.includes(slot)) return error('SLOT_INVALID', '스킬에 맞는 슬롯을 선택하세요.');
+      if (skill.slot === slot) return { ok: true, data: { skillId, slot } };
+
+      const replaced = slot === null ? null : skills.find(owned => owned.slot === slot);
+      if (replaced) replaced.slot = null;
+      skill.slot = slot;
+
+      p.augmentPending = true;
+      try {
+        await storage.saveSkillSlot?.({ runId: room.runId, userId, skillId, slot });
+        p.skills = skills;
+        if (p.socketId) io.to(p.socketId).emit('skill:changed', { skills });
+      } finally {
+        p.augmentPending = false;
+      }
+      return { ok: true, data: { skillId, slot } };
+    });
+    action('chest:open', async (room, p, { attemptId }) => {
+      if (attemptId !== room.attemptId || !p.hp) return invalid();
+      if (room.reward && room.reward.kind !== 'AUGMENT') return { ok: true, data: room.reward };
+      if (room.phase !== 'loot' || isBossStage(room.stage) || room.pendingReward) return invalid();
+      if (distance(p, room.chest) > 140) return tooFar();
+      const players = [...room.members.values()].filter(member => !member.left);
+      const classIds = Object.keys(classes).filter(id => !players.some(member => member.classId === id));
+      const eligible = room.stage <= 4 ? players.filter(member => member.classId === null) : players;
+      if (!eligible.length || (room.stage <= 4 && !classIds.length)) return invalid();
+      const selected = eligible[Math.floor(random() * eligible.length)];
+      let reward = { runId: room.runId, stage: room.stage, attemptId, recipientId: selected.userId,
+        openedBy: p.userId };
+      if (room.stage <= 4) {
+        reward.kind = 'CLASS';
+        reward.classId = classIds[Math.floor(random() * classIds.length)];
+      } else {
+        reward.kind = 'ITEM';
+        reward.weapon = storage.rollWeapon(selected.classId, random);
+        reward.classId = null;
+        reward.itemId = reward.weapon.weaponDefId;
+        reward.inventoryId = attemptId;
+      }
+      room.pendingReward = true;
+      try {
+        reward = await storage.saveLoot(reward);
+        const recipient = room.members.get(reward.recipientId);
+        if (reward.kind === 'CLASS') {
+          recipient.classId = reward.classId;
+          recipient.skills = starterSkills(recipient.classId);
+          if (recipient.classId === 'mage') recipient.mp = 100;
+        } else {
+          recipient.inventory.push({ ...reward.weapon, inventoryId: reward.inventoryId });
+        }
+        room.reward = reward;
+        emit(room, 'loot:result', reward);
+        transition(room);
+        return { ok: true, data: reward };
+      } finally {
+        room.pendingReward = false;
+      }
+    });
+    action('loot:equip', async (room, p, { inventoryId }) => {
+      if (room.pendingReward || (room.phase !== 'portal' && room.phase !== 'loot')) return invalid();
+      const weapon = p.inventory.find(item => item.inventoryId === inventoryId);
+      if (!weapon) return invalid();
+      room.pendingReward = true;
+      try {
+        await storage.equipLoot?.({ runId: room.runId, userId, inventoryId });
+      } finally {
+        room.pendingReward = false;
+      }
+      p.weapon = weapon;
+      p.maxHp = 100 + (weapon.hp ?? 0);
+      p.hp = Math.min(p.hp, p.maxHp);
+      return ok;
+    });
+    action('portal:enter', async (room, p, { attemptId }) => {
+      if (room.pendingReward || room.phase !== 'portal' || room.host !== p.userId || attemptId !== room.attemptId ||
+          [...room.members.values()].some(member => member.augmentPending)) return invalid();
+      if (room.stage >= lastPlayableStage) return error('STAGE_DRAFT', '다음 스테이지는 준비 중입니다.');
+      const nextStage = room.stage + 1;
+      room.pendingReward = true;
+      try {
+        if (storage.isStageAvailable && !(await storage.isStageAvailable(nextStage))) {
+          return error('STAGE_DRAFT', '다음 스테이지는 준비 중입니다.');
+        }
+        await storage.advanceRun?.(room.runId, nextStage);
+      } finally {
+        room.pendingReward = false;
+      }
+      room.stage = nextStage;
+      startStage(room);
+      return ok;
+    });
+    bind('ping', ({ t }) => { socket.emit('pong', { t, serverTime: Date.now() }); });
+    socket.on('disconnect', () => {
+      const room = roomForUser();
+      const p = playerFor(room);
+      if (p?.socketId !== socket.id) return;
+      if (room.status === 'waiting') leave(room, p);
+      else {
+        p.socketId = null;
+        p.target = null;
+        p.expires = Date.now() + reconnectMs;
+      }
+    });
+  });
+
+  return {
+    stop: () => clearInterval(timer),
+    list: () => [...rooms.values()].filter(r => r.status === 'waiting' && r.members.size < 4).map(r => ({
+      roomId: r.id, title: r.title, hostNickname: r.members.get(r.host)?.nickname ?? r.hostNickname,
+      members: r.members.size, maxMembers: 4, classes: [...r.members.values()].map(p => p.classId).filter(Boolean),
+      createdAt: new Date(r.createdAt).toISOString(),
+    })),
+    async create(user, title) {
+      if (membership.has(user.userId)) return invalid();
+      if (title !== undefined && (typeof title !== 'string' || !title.trim() || title.trim().length > 20)) {
+        return error('BAD_REQUEST', '방 제목은 1~20자입니다.');
+      }
+      const id = 'r_' + randomUUID();
+      const room = { id, title: title?.trim() ?? user.nickname + '의 방', host: user.userId,
+        hostNickname: user.nickname, createdAt: Date.now(), members: new Map(), status: 'waiting', tick: 0, stage: 1, stages: [] };
+      membership.set(user.userId, id);
+      try {
+        await storage.createRoom({ roomId: id, hostUserId: user.userId, createdAt: new Date(room.createdAt).toISOString() });
+      } catch (err) {
+        membership.delete(user.userId);
+        throw err;
+      }
+      rooms.set(id, room);
+      return { ok: true, data: { roomId: id } };
+    },
+  };
+}
