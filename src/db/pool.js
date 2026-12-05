@@ -1,12 +1,26 @@
-const mysql = require('mysql2/promise');
+import { readFile } from 'node:fs/promises';
+import mysql from 'mysql2/promise';
 
-const pool = mysql.createPool({
-  host: process.env.DB_HOST,
-  port: Number(process.env.DB_PORT),
-  user: process.env.DB_USER,
-  password: process.env.DB_PASSWORD,
-  database: process.env.DB_NAME,
-  connectionLimit: 5,
-});
+export async function mysqlConnectionOptions(env) {
+  for (const key of ['DB_HOST', 'DB_USER', 'DB_PASSWORD', 'DB_NAME', 'DB_SSL_CA']) {
+    if (!env[key]) throw new Error(key + ' is required for MySQL storage');
+  }
+  const port = Number(env.DB_PORT || 3306);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('DB_PORT must be a valid TCP port');
+  return {
+    host: env.DB_HOST,
+    port,
+    user: env.DB_USER,
+    password: env.DB_PASSWORD,
+    database: env.DB_NAME,
+    connectTimeout: 5000,
+    timezone: 'Z',
+    supportBigNumbers: true,
+    bigNumberStrings: true,
+    ssl: { ca: await readFile(env.DB_SSL_CA), rejectUnauthorized: true, verifyIdentity: true },
+  };
+}
 
-module.exports = pool;
+export async function createDatabasePool(env) {
+  return mysql.createPool({ ...await mysqlConnectionOptions(env), connectionLimit: 5 });
+}
