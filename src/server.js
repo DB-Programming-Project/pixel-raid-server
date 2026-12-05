@@ -40,7 +40,15 @@ export function createGameServer({ secret, storage = createMemoryStorage(), orig
   const raid = createRaid(io, storage, options);
   app.disable('x-powered-by');
   app.use(express.json({ limit: '8kb' }));
-  app.get('/health', (_, res) => res.json({ ok: true }));
+  app.get('/health', (_, res) => res.json({ ok: true, status: 'ok' }));
+  app.get('/ready', async (_, res) => {
+    try {
+      await storage.checkReady?.();
+      res.json({ ok: true, status: 'ready' });
+    } catch {
+      res.status(503).json({ ok: false, status: 'unavailable' });
+    }
+  });
   app.use('/api/rooms', (req, res, next) => {
     const origin = req.get('origin');
     if (allowed(origin) && origin) {

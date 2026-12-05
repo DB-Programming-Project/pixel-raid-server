@@ -524,6 +524,16 @@ export function createRaid(io, storage, { random = Math.random, reconnectMs = 30
       startStage(room);
       return ok;
     });
+    action('chat', (room, p, { message }) => {
+      if (typeof message !== 'string' || !message.trim() || message.trim().length > 140) {
+        return error('BAD_REQUEST', '채팅은 1~140자로 입력하세요.');
+      }
+      const now = Date.now();
+      if (now - (p.lastChatAt ?? 0) < 700) return error('RATE_LIMIT', '잠시 후 다시 보내세요.');
+      p.lastChatAt = now;
+      emit(room, 'chat', { userId: p.userId, nick: p.nickname, message: message.trim() });
+      return ok;
+    });
     bind('ping', ({ t }) => { socket.emit('pong', { t, serverTime: Date.now() }); });
     socket.on('disconnect', () => {
       const room = roomForUser();

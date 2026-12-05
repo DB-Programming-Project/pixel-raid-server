@@ -49,6 +49,10 @@ npm.cmd test
 
 ## EC2에서 MySQL 저장소 사용
 
+`GET /health`는 서버 프로세스 응답, `GET /ready`는 저장소 준비 상태를 확인합니다. MySQL 사용 시 준비 확인에 실패하면 503을 반환합니다. EC2에서 연결만 점검할 때는 `npm run check:db`를 실행합니다. 게임 서버와 연결 점검 도구 모두 같은 DB 환경변수와 RDS CA 파일을 사용합니다.
+
+네트워크 포트 없이 전투와 4인 레이드 상태 전이를 검증하려면 `npm run test:local`을 실행합니다. 이 테스트는 로컬 Socket.IO 어댑터를 대신하는 테스트 더블을 사용합니다. 브라우저나 실제 MySQL을 사용하는 테스트 명령은 아래에 있습니다.
+
 빈 개발 DB에 [인프라 저장소의 schema.sql](https://github.com/DB-Programming-Project/pixel-raid-infra/blob/feat/mysql-schema/db/schema.sql)을 먼저 적용합니다. EC2의 실행 환경에 `DB_STORAGE=mysql`, `DB_HOST`(RDS 엔드포인트), `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `DB_SSL_CA`(EC2에 있는 RDS CA 번들 경로)를 설정합니다. 전용 애플리케이션 계정을 사용합니다. 로컬 기본값은 `DB_STORAGE=memory`입니다.
 
 MySQL 모드에서 JWT의 `userId`는 DB에 이미 존재하는 `users.id`여야 합니다. 시작 시 테이블 연결을 검증하며, 방장이 레이드를 시작하면 판과 참가자를 저장합니다. 직업 추첨·무기 보상·인벤토리는 단일 트랜잭션으로 커밋하고 무기 교체도 저장합니다. 레이드 진행 상태는 전투 메모리와 DB 보상 기록을 함께 사용합니다. 증강 후보, 선택 결과와 QWER 편성은 MySQL에 저장합니다. 전투 시도는 시작 시 ACTIVE로 기록하고 전멸하면 FAILED로 변경합니다. 재도전은 같은 스테이지에 새 시도를 기록하며 클리어 보상은 성공한 시도에만 연결합니다. 서버 재시작 후 기존 전투 복구는 별도 작업입니다.
@@ -64,3 +68,9 @@ node --env-file-if-exists=.env --test --test-name-pattern='MySQL persists' test/
 ~~~
 
 이 테스트는 1-1~1-10을 실제 소켓으로 진행하고, 서버와 연결 풀을 닫은 뒤 새 DB 연결에서 직업 보상 4건, 무기 보상과 장착 상태, 4명의 증강 선택과 슬롯 저장 결과를 조회합니다. 성공 시 검증한 레이드 ID를 출력합니다. 각 실행은 검증용 레이드 기록을 개발 DB에 남깁니다. `DB_TEST_USER_IDS`를 설정하지 않으면 기본 테스트에서는 MySQL 검증을 건너뜁니다.
+
+## 로컬 4인 브라우저 검증
+
+`pixel-raid-client`를 이 저장소와 같은 상위 폴더에 받습니다. 이 저장소에서 `npm ci` 후 `node scripts/local-online.mjs`를 실행합니다. 로컬 주소와 테스트 JWT 네 개가 터미널에 표시됩니다. 기본 포트 3000이 사용 중이면 `RAID_LOCAL_PORT`로 다른 번호를 지정할 수 있습니다.
+
+Windows에서 `node scripts/test-online.mjs`를 실행하면 Edge의 브라우저 탭 네 개로 로비·전투·보상·재접속을 검증합니다. Edge 경로가 다르면 `RAID_TEST_BROWSER`에 실행 파일 경로를 지정합니다. 사용자 프로필과 실제 RDS 계정은 사용하지 않습니다.

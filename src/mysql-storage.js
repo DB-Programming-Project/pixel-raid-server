@@ -1,28 +1,11 @@
 import { createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
-import mysql from 'mysql2/promise';
+import { createDatabasePool } from './db/pool.js';
+export { mysqlConnectionOptions } from './db/pool.js';
 import { rollWeapon } from './storage.js';
 import { starterSkills } from './skills.js';
 
-export async function mysqlConnectionOptions(env) {
-  for (const key of ['DB_HOST', 'DB_USER', 'DB_PASSWORD', 'DB_NAME', 'DB_SSL_CA']) {
-    if (!env[key]) throw new Error(key + ' is required for MySQL storage');
-  }
-  return {
-    host: env.DB_HOST,
-    port: Number(env.DB_PORT ?? 3306),
-    user: env.DB_USER,
-    password: env.DB_PASSWORD,
-    database: env.DB_NAME,
-    timezone: 'Z',
-    supportBigNumbers: true,
-    bigNumberStrings: true,
-    ssl: { ca: await readFile(env.DB_SSL_CA), rejectUnauthorized: true, verifyIdentity: true },
-  };
-}
-
 export async function createMysqlStorage(env) {
-  const pool = mysql.createPool(await mysqlConnectionOptions(env));
+  const pool = await createDatabasePool(env);
 
   async function transaction(work) {
     const connection = await pool.getConnection();
@@ -81,6 +64,7 @@ export async function createMysqlStorage(env) {
   return {
     rollWeapon,
     close: () => pool.end(),
+    checkReady: () => pool.query({ sql: 'SELECT 1', timeout: 2000 }),
     isStageAvailable: stage => stageAvailable(pool, stage),
     async failAttempt(runId, stage, attemptNo) {
       await transaction(async db => {

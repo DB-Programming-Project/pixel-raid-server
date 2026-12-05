@@ -1,11 +1,13 @@
 {
-  "name": "raid-server",
+  "name": "pixel-raid-server",
   "version": "0.1.0",
   "private": true,
   "type": "module",
   "scripts": {
     "start": "node --env-file-if-exists=.env src/server.js",
-    "test": "node --test"
+    "test": "node --test",
+    "check:db": "node --env-file-if-exists=.env src/db/check.js",
+    "test:local": "node --test test/combat.test.js test/coop.test.js test/raid-local.test.js test/server-local.test.js"
   },
   "engines": {
     "node": ">=24"
