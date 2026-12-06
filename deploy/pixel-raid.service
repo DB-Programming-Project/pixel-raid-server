@@ -1,0 +1,24 @@
+[Unit]
+Description=Pixel Raid REST API
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pixel-raid
+Group=pixel-raid
+WorkingDirectory=/opt/pixel-raid/current
+Environment=NODE_ENV=production
+EnvironmentFile=/etc/pixel-raid/api.env
+ExecStart=/usr/bin/env node src/server.js
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target

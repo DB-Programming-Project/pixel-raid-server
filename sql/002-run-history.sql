@@ -1,0 +1,1 @@
+ALTER TABLE runs ADD COLUMN ended_at DATETIME(3) NULL;

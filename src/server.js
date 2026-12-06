@@ -4,10 +4,12 @@ import { pathToFileURL } from 'node:url';
 import express from 'express';
 import jwt from 'jsonwebtoken';
 import { Server } from 'socket.io';
+import { mountApi } from './app.js';
+import { closeApiPool } from './db/pool.js';
 import { createRaid } from './raid.js';
 import { createMemoryStorage } from './storage.js';
 
-export function createGameServer({ secret, storage = createMemoryStorage(), origins = [], ...options } = {}) {
+export function createGameServer({ secret, storage = createMemoryStorage(), origins = [], api, ...options } = {}) {
   if (!secret) throw new Error('JWT_SECRET is required');
   const app = express();
   const http = createServer(app);
@@ -39,6 +41,7 @@ export function createGameServer({ secret, storage = createMemoryStorage(), orig
   });
   const raid = createRaid(io, storage, options);
   app.disable('x-powered-by');
+  if (api) mountApi(app, { secret, ...api });
   app.use(express.json({ limit: '8kb' }));
   app.get('/health', (_, res) => res.json({ ok: true, status: 'ok' }));
   app.get('/ready', async (_, res) => {
@@ -90,8 +93,27 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
   const storage = storageMode === 'mysql'
     ? await (await import('./mysql-storage.js')).createMysqlStorage(process.env)
     : undefined;
-  const server = createGameServer({ secret: process.env.JWT_SECRET, origins, storage });
-  server.http.listen(Number(process.env.PORT ?? 3000), () => {
+  const server = createGameServer({ secret: process.env.JWT_SECRET, origins, storage, api: {} });
+  server.http.listen(Number(process.env.PORT ?? 3000), process.env.BIND_HOST || undefined, () => {
     console.log('Raid server listening on', server.http.address().port);
   });
+
+  const shutdown = async () => {
+    try {
+      await server.close();
+    } finally {
+      await closeApiPool();
+    }
+  };
+  let stopping = false;
+  for (const signal of ['SIGINT', 'SIGTERM']) {
+    process.once(signal, () => {
+      if (stopping) return;
+      stopping = true;
+      void shutdown().catch(error => {
+        console.error('Server shutdown failed:', error.code || error.name);
+        process.exitCode = 1;
+      });
+    });
+  }
 }
