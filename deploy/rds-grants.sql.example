@@ -1,0 +1,14 @@
+-- the_last_raid와 raid_api 계정 이름을 배포 환경에 맞춘다.
+GRANT SELECT ON the_last_raid.* TO 'raid_api'@'%';
+-- 사용자별 변경 명령을 직렬화하는 SELECT FOR UPDATE에 필요하다.
+GRANT INSERT, UPDATE (id) ON the_last_raid.users TO 'raid_api'@'%';
+GRANT INSERT, UPDATE ON the_last_raid.auth_sessions TO 'raid_api'@'%';
+GRANT INSERT, UPDATE ON the_last_raid.runs TO 'raid_api'@'%';
+GRANT INSERT, UPDATE, DELETE ON the_last_raid.run_players TO 'raid_api'@'%';
+GRANT INSERT, UPDATE ON the_last_raid.stage_attempts TO 'raid_api'@'%';
+GRANT INSERT, UPDATE ON the_last_raid.rewards TO 'raid_api'@'%';
+GRANT INSERT, UPDATE ON the_last_raid.inventory TO 'raid_api'@'%';
+GRANT INSERT, UPDATE ON the_last_raid.player_skills TO 'raid_api'@'%';
+GRANT INSERT, UPDATE ON the_last_raid.augment_offers TO 'raid_api'@'%';
+GRANT INSERT, UPDATE ON the_last_raid.augment_options TO 'raid_api'@'%';
+GRANT INSERT ON the_last_raid.request_log TO 'raid_api'@'%';

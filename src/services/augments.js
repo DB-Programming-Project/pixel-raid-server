@@ -1,0 +1,70 @@
+import { randomInt } from 'node:crypto';
+import { query, one, insert } from '../db/store.js';
+import { runCommand, bump, state } from './commands.js';
+import { id, ensure } from '../errors.js';
+
+// 전투 계산 없이 직업 마스터와 이미 보유한 스킬로 개인별 선택지를 만든다.
+async function createOffers(db, runId, attemptId) {
+  const players = await query(db, 'SELECT id, class_id, level FROM run_players WHERE run_id=? ORDER BY seat_no', [runId]);
+  const offers = [];
+  for (const player of players) {
+    const choices = await query(db, `SELECT s.id AS skillId, p.skill_level, p.is_evolved
+      FROM skills s LEFT JOIN player_skills p ON p.skill_id=s.id AND p.run_player_id=? WHERE s.class_id=?`,
+      [player.id, player.class_id]);
+    state(choices.length > 0, 'NO_ELIGIBLE_SKILL');
+    const offerId = await insert(db, 'INSERT INTO augment_offers (run_id,attempt_id,run_player_id) VALUES (?,?,?)',
+      [runId, attemptId, player.id]);
+    const options = [];
+    while (options.length < 3 && choices.length) {
+      const [choice] = choices.splice(randomInt(choices.length), 1);
+      let kind = 'LEARN';
+      if (choice.skill_level) kind = choice.skill_level >= 2 && !choice.is_evolved ? 'EVOLVE' : 'UPGRADE';
+      const optionNo = options.length + 1;
+      const optionId = await insert(db, 'INSERT INTO augment_options (offer_id,option_no,kind,skill_id) VALUES (?,?,?,?)',
+        [offerId, optionNo, kind, choice.skillId]);
+      options.push({ id: optionId, optionNo, kind, skillId: choice.skillId });
+    }
+    offers.push({ playerId: player.id, offerId, options });
+  }
+  return { offers, levelUps: players.map(p => ({ playerId: p.id, level: p.level })) };
+}
+
+function selectAugment(args) {
+  const { offerId, optionId, slot = null } = args;
+  return runCommand(args, 'selectAugment', [id(offerId), id(optionId), slot], async (db, run, actor) => {
+    state(run.status === 'REWARD');
+    const offer = await one(db, `SELECT o.*, a.stage_id FROM augment_offers o JOIN stage_attempts a ON a.id=o.attempt_id
+      WHERE o.id=? AND o.run_id=? FOR UPDATE OF o`, [offerId, run.id]);
+    ensure(offer, 404, 'OFFER_NOT_FOUND', '증강을 찾을 수 없습니다.');
+    ensure(offer.run_player_id === actor.id, 403, 'NOT_OWNER', '본인의 증강만 선택할 수 있습니다.');
+    state(offer.stage_id === run.current_stage_id);
+    state(offer.status === 'PENDING', 'ALREADY_SELECTED');
+    const option = await one(db, `SELECT o.kind, o.skill_id, s.kind AS skill_kind FROM augment_options o
+      JOIN skills s ON s.id=o.skill_id WHERE o.id=? AND o.offer_id=? AND s.class_id=?`, [optionId, offerId, actor.class_id]);
+    state(option, 'INVALID_OPTION');
+    const params = [actor.id, option.skill_id];
+    const current = await one(db, 'SELECT * FROM player_skills WHERE run_player_id=? AND skill_id=?', params);
+    if (option.kind === 'LEARN') {
+      state(!current, 'INVALID_OPTION');
+      state(option.skill_kind === 'ult' ? slot === 'R' : ['Q','W','E'].includes(slot), 'SLOT_INVALID');
+      await query(db, 'UPDATE player_skills SET slot=NULL WHERE run_player_id=? AND slot=?', [actor.id, slot]);
+      await query(db, 'INSERT INTO player_skills (run_player_id,skill_id,slot) VALUES (?,?,?)', [...params, slot]);
+    } else {
+      state(slot === null, 'SLOT_INVALID');
+      state(current, 'INVALID_OPTION');
+      if (option.kind === 'EVOLVE') {
+        state(!current.is_evolved && current.skill_level >= 2, 'INVALID_OPTION');
+        await query(db, 'UPDATE player_skills SET is_evolved=1 WHERE id=?', [current.id]);
+      } else {
+        await query(db, 'UPDATE player_skills SET skill_level=skill_level+1 WHERE id=?', [current.id]);
+      }
+    }
+    await query(db, 'UPDATE augment_options SET is_selected=1 WHERE id=?', [optionId]);
+    await query(db, "UPDATE augment_offers SET status='SELECTED',selected_at=UTC_TIMESTAMP(3) WHERE id=?", [offerId]);
+    const skill = await one(db, 'SELECT skill_level,slot,is_evolved FROM player_skills WHERE run_player_id=? AND skill_id=?', params);
+    return { offerId, optionId, skillId: option.skill_id, skillLevel: skill.skill_level, slot: skill.slot,
+      isEvolved: Boolean(skill.is_evolved), version: await bump(db, run) };
+  });
+}
+
+export { createOffers, selectAugment };

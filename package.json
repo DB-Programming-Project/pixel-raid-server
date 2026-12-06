@@ -5,18 +5,23 @@
   "type": "module",
   "scripts": {
     "start": "node --env-file-if-exists=.env src/server.js",
-    "test": "node --test",
+    "test": "node --test \"test/*.test.js\"",
     "check:db": "node --env-file-if-exists=.env src/db/check.js",
-    "test:local": "node --test test/combat.test.js test/coop.test.js test/raid-local.test.js test/server-local.test.js"
+    "test:local": "node --test test/combat.test.js test/coop.test.js test/raid-local.test.js test/server-local.test.js",
+    "test:api": "bash scripts/test-mysql.sh",
+    "db:check": "node --env-file-if-exists=.env src/db/check.js",
+    "db:status": "node --env-file-if-exists=.env scripts/schema-status.js"
   },
   "engines": {
     "node": ">=24"
   },
   "dependencies": {
     "express": "^5.3.0",
+    "express-rate-limit": "^8.7.5",
     "jsonwebtoken": "^9.0.3",
     "mysql2": "^3.26.1",
-    "socket.io": "^4.8.4"
+    "socket.io": "^4.8.4",
+    "swagger-ui-express": "^5.0.1"
   },
   "devDependencies": {
     "socket.io-client": "^4.8.4"
