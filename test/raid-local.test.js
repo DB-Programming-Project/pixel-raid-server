@@ -77,6 +77,33 @@ function combatTarget(player, enemy, index) {
   return clampPosition(enemy.x + (index % 2 ? -1 : 1) * (ranged ? 165 : 31), enemy.y);
 }
 
+test('online rooms expose unique four-character codes and accept them case-insensitively', async t => {
+  const { raid, storage, connect } = makeParty(t);
+  let finishCreate;
+  storage.createRoom = () => new Promise(resolve => { finishCreate = resolve; });
+  const pending = raid.create({ userId: 1, nickname: 'First' });
+  storage.createRoom = async () => {};
+  const second = await raid.create({ userId: 2, nickname: 'Second' }, 'Custom title');
+  finishCreate();
+  const first = await pending;
+  for (const entry of [first, second]) {
+    assert.match(entry.data.roomCode, /^[A-Z0-9]{4}$/);
+    assert.match(entry.data.roomCode, /[A-Z]/);
+    assert.match(entry.data.roomCode, /[0-9]/);
+  }
+  assert.notEqual(first.data.roomCode, second.data.roomCode);
+  assert.equal(raid.list().find(room => room.roomId === first.data.roomId).title, first.data.roomCode);
+  assert.equal(raid.list().find(room => room.roomId === second.data.roomId).title, 'Custom title');
+  const host = connect(1);
+  const guest = connect(3);
+  assert.equal((await host.request('room:join', { roomId: first.data.roomId })).ok, true);
+  assert.deepEqual((await guest.request('room:join', { roomCode: ' ' + first.data.roomCode.toLowerCase() + ' ' })).data, first.data);
+  assert.equal(host.events.get('room:state').members.length, 2);
+  await guest.request('room:leave', {});
+  await host.request('room:leave', {});
+  assert.equal((await guest.request('room:join', { roomCode: first.data.roomCode })).error.code, 'NOT_FOUND');
+});
+
 test('local raid rules support four players from 1-1 through 1-10 and into practice', async t => {
   const { start, step, storage, raid, connect } = makeParty(t);
   const { party, roomId } = await start();

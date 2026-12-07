@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { randomInt, randomUUID } from 'node:crypto';
 import { enemyAction } from './skeletons.js';
 import { queueUnitySkill, unitySkill } from './unity-skills.js';
 import { beginBoss, castBossSkill, center, clampPosition, distance, heroStats, isBossStage, mapSize, queueBasicAttack, beginPractice, resetStage, tick } from './combat.js';
@@ -10,9 +10,20 @@ const point = (x, y) => Number.isInteger(x) && Number.isInteger(y) && x >= 0 && 
 const invalid = () => error('INVALID_STATE', '지금은 할 수 없는 행동입니다.');
 const tooFar = () => error('TOO_FAR', '대상에 더 가까이 이동하세요.');
 const ok = { ok: true };
+const roomCodeAlphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+const roomCodePattern = /^[A-Z0-9]{4}$/;
+
+function generateRoomCode(reservedCodes) {
+  for (let attempt = 0; attempt < 64; attempt++) {
+    const code = Array.from({ length: 4 }, () => roomCodeAlphabet[randomInt(roomCodeAlphabet.length)]).join('');
+    if (/[A-Z]/.test(code) && /[0-9]/.test(code) && !reservedCodes.has(code)) return code;
+  }
+  return null;
+}
 
 export function createRaid(io, storage, { random = Math.random, reconnectMs = 30_000 } = {}) {
   const rooms = new Map();
+  const roomIdsByCode = new Map();
   const membership = new Map();
   const emit = (room, event, payload) => io.to(room.id).emit(event, payload);
   const maxMembers = 4;
@@ -21,7 +32,7 @@ export function createRaid(io, storage, { random = Math.random, reconnectMs = 30
   const allReady = room => room.members.size === maxMembers &&
     [...room.members.values()].every(member => member.ready && member.socketId);
   const broadcast = room => emit(room, 'room:state', {
-    roomId: room.id, status: room.status === 'waiting' && allReady(room) ? 'ready' : room.status, hostUserId: room.host, members: [...room.members.values()].map(waiting),
+    roomId: room.id, roomCode: room.code, status: room.status === 'waiting' && allReady(room) ? 'ready' : room.status, hostUserId: room.host, members: [...room.members.values()].map(waiting),
   });
   const active = room => [...room.members.values()].filter(p => !p.left && p.hp > 0);
 
@@ -153,6 +164,7 @@ export function createRaid(io, storage, { random = Math.random, reconnectMs = 30
   function closeRoom(room) {
     room.status = 'closed';
     rooms.delete(room.id);
+    roomIdsByCode.delete(room.code);
     for (const p of room.members.values()) {
       if (membership.get(p.userId) === room.id) membership.delete(p.userId);
     }
@@ -289,8 +301,11 @@ export function createRaid(io, storage, { random = Math.random, reconnectMs = 30
       });
     };
 
-    bind('room:join', ({ roomId }) => {
-      const room = rooms.get(roomId);
+    bind('room:join', ({ roomId, roomCode }) => {
+      const entered = roomId ?? roomCode;
+      if (typeof entered !== 'string') return error('NOT_FOUND', '방을 찾을 수 없습니다.');
+      const code = entered.trim().toUpperCase();
+      const room = rooms.get(roomCodePattern.test(code) ? roomIdsByCode.get(code) : entered.trim());
       if (!room) return error('NOT_FOUND', '방을 찾을 수 없습니다.');
       if (room.status === 'starting') return invalid();
       if (roomForUser() && roomForUser() !== room) return invalid();
@@ -311,8 +326,8 @@ export function createRaid(io, storage, { random = Math.random, reconnectMs = 30
       p.socketId = socket.id;
       p.tokenFingerprint = tokenFingerprint;
       if (previous && previous !== socket.id) io.sockets.sockets.get(previous)?.disconnect(true);
-      membership.set(userId, roomId);
-      socket.join(roomId);
+      membership.set(userId, room.id);
+      socket.join(room.id);
       broadcast(room);
       if (room.status === 'playing') {
         snapshot(room);
@@ -324,7 +339,7 @@ export function createRaid(io, storage, { random = Math.random, reconnectMs = 30
         }
         return { ok: true, data: { attemptId: room.attemptId, nextSeq: p.seq + 1 } };
       }
-      return ok;
+      return { ok: true, data: { roomId: room.id, roomCode: room.code } };
     });
 
     function action(name, handler, input = false) {
@@ -662,7 +677,7 @@ export function createRaid(io, storage, { random = Math.random, reconnectMs = 30
     },
     stop: () => clearInterval(timer),
     list: () => [...rooms.values()].filter(r => r.status === 'waiting' && occupiedSeats(r) < maxMembers).map(r => ({
-      roomId: r.id, title: r.title, hostNickname: r.members.get(r.host)?.nickname ?? r.hostNickname,
+      roomId: r.id, roomCode: r.code, title: r.title, hostNickname: r.members.get(r.host)?.nickname ?? r.hostNickname,
       members: occupiedSeats(r), maxMembers, classes: [...r.members.values()].map(p => p.classId).filter(Boolean),
       createdAt: new Date(r.createdAt).toISOString(),
     })),
@@ -671,18 +686,22 @@ export function createRaid(io, storage, { random = Math.random, reconnectMs = 30
       if (title !== undefined && (typeof title !== 'string' || !title.trim() || title.trim().length > 20)) {
         return error('BAD_REQUEST', '방 제목은 1~20자입니다.');
       }
+      const code = generateRoomCode(roomIdsByCode);
+      if (!code) return error('ROOM_CODE_UNAVAILABLE', '방 코드를 만들 수 없습니다. 다시 시도하세요.');
       const id = 'r_' + randomUUID();
-      const room = { id, unityCombat: true, title: title?.trim() ?? user.nickname + '의 방', host: user.userId,
+      const room = { id, code, unityCombat: true, title: title?.trim() ?? code, host: user.userId,
         hostNickname: user.nickname, createdAt: Date.now(), members: new Map(), status: 'waiting', tick: 0, stage: 1, stages: [] };
       membership.set(user.userId, id);
+      roomIdsByCode.set(code, id);
       try {
         await storage.createRoom({ roomId: id, hostUserId: user.userId, createdAt: new Date(room.createdAt).toISOString() });
       } catch (err) {
         membership.delete(user.userId);
+        roomIdsByCode.delete(code);
         throw err;
       }
       rooms.set(id, room);
-      return { ok: true, data: { roomId: id } };
+      return { ok: true, data: { roomId: id, roomCode: code } };
     },
   };
 }
