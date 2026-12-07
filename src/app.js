@@ -10,8 +10,9 @@ import * as rewards from './services/rewards.js';
 import { selectAugment } from './services/augments.js';
 import { getRun, rankings } from './services/state.js';
 
-export function mountApi(app, { secret = process.env.JWT_SECRET, auth = authService({ secret }), onCommitted } = {}) {
-  const origins = (process.env.CORS_ORIGINS || process.env.CLIENT_ORIGINS || '').split(',').map(s => s.trim()).filter(Boolean);
+export function mountApi(app, { secret = process.env.JWT_SECRET, auth = authService({ secret }), onCommitted, getRewardInteraction } = {}) {
+  const origins = [process.env.CORS_ORIGINS, process.env.CLIENT_ORIGINS]
+    .filter(Boolean).flatMap(list => list.split(',')).map(origin => origin.trim()).filter(Boolean);
   app.set('trust proxy', 'loopback');
   app.get('/api-docs/openapi.json', (_req, res) => res.json(openapi));
   const docsOptions = { swaggerOptions: { url: '/api-docs/openapi.json', validatorUrl: null } };
@@ -19,7 +20,7 @@ export function mountApi(app, { secret = process.env.JWT_SECRET, auth = authServ
 
   app.get('/api/ready', async (_req, res) => {
     try {
-      await getApiPool().query(`SELECT u.login_id,u.password_hash,r.ended_at,a.server_result_id,a.result_body,w.claimed_version
+      await getApiPool().query(`SELECT u.login_id,u.password_hash,r.ended_at,a.server_result_id,a.result_body,a.advance_body,w.claimed_version,w.drop_rarity,w.ground_item_id,w.drop_opened_by,w.drop_open_version
         FROM users u,runs r,stage_attempts a,rewards w LIMIT 0`);
       res.json({ status: 'ready' });
     } catch {
@@ -85,7 +86,7 @@ export function mountApi(app, { secret = process.env.JWT_SECRET, auth = authServ
   }
   post('/runs', [], lobby.create, 201);
   post('/runs/join', ['roomCode'], lobby.join);
-  post('/runs/:runId/rewards/:rewardId/open', [], rewards.claimReward);
+  post('/runs/:runId/rewards/:rewardId/open', [], args => rewards.claimReward({ ...args, getInteraction: getRewardInteraction }));
   post('/runs/:runId/inventory/:inventoryId/equip', [], rewards.equip);
   post('/runs/:runId/augments/:offerId/select', ['optionId','slot'], selectAugment);
 

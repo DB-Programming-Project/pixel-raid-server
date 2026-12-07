@@ -12,6 +12,8 @@ const changes = [
   ['002-run-history.sql', 'runs', ['ended_at']],
   ['003-stage-results.sql', 'stage_attempts', ['server_result_id', 'result_body'], ['run_id', 'server_result_id']],
   ['004-claimed-version.sql', 'rewards', ['claimed_version']],
+  ['005-ground-drops.sql', 'rewards', ['drop_rarity','ground_item_id','drop_opened_by','drop_open_version']],
+  ['006-reward-transition.sql', 'stage_attempts', ['advance_body']],
 ];
 
 async function status() {
@@ -31,6 +33,12 @@ async function status() {
     console.log(filename, result);
     if (count !== names.length || !indexed) process.exitCode = 1;
   }
+  const monsters = await query(pool, 'SELECT name FROM monsters WHERE tier=1 AND id BETWEEN 1 AND 10 ORDER BY id');
+  const names = ['해골 검사','해골 방패병','해골 궁수','해골 마법사','해골 돌격병','해골 폭탄병','해골 사제','해골 기사','해골 암살자','해골 군주'];
+  const [family] = await query(pool, 'SELECT boss_name FROM monster_families WHERE tier=1');
+  const updated = monsters.length === 10 && monsters.every((row, i) => row.name === names[i]) && family?.boss_name === names[9];
+  console.log('007-unity-masters.sql', updated ? '1단계 이름 확인' : '1단계 이름 갱신 필요');
+  if (!updated) process.exitCode = 1;
 }
 status().catch(err => {
   console.error(err.code || err.message);
