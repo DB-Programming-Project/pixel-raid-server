@@ -1,6 +1,7 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createDatabasePool } from './db/pool.js';
 export { mysqlConnectionOptions } from './db/pool.js';
+import { openWeapon, pickupWeapon, readReward, rewardView } from './services/weapon-drops.js';
 import { rollWeapon } from './storage.js';
 import { starterSkills } from './skills.js';
 
@@ -65,6 +66,14 @@ export async function createMysqlStorage(env) {
     rollWeapon,
     close: () => pool.end(),
     checkReady: () => pool.query({ sql: 'SELECT 1', timeout: 2000 }),
+    async findActiveLoginSession(userId, tokenHash) {
+      const [[user]] = await pool.execute(
+        'SELECT u.nickname FROM users u JOIN auth_sessions s ON s.user_id = u.id ' +
+        'WHERE u.id = ? AND s.token_hash = ? AND s.revoked_at IS NULL AND s.expires_at > UTC_TIMESTAMP(3)',
+        [userId, tokenHash],
+      );
+      return user ? { userId, nickname: user.nickname } : null;
+    },
     isStageAvailable: stage => stageAvailable(pool, stage),
     async failAttempt(runId, stage, attemptNo) {
       await transaction(async db => {
@@ -123,8 +132,8 @@ export async function createMysqlStorage(env) {
           await db.execute('INSERT INTO player_skills (run_player_id, skill_id, slot) VALUES (?, ?, ?)',
             [row.run_player_id, skill.skillId, skill.slot]);
         } else {
-          await db.execute('UPDATE player_skills SET skill_level = ? WHERE run_player_id = ? AND skill_id = ?',
-            [skill.skillLevel, row.run_player_id, skill.skillId]);
+          await db.execute('UPDATE player_skills SET skill_level = ?, is_evolved = ? WHERE run_player_id = ? AND skill_id = ?',
+            [skill.skillLevel, skill.isEvolved, row.run_player_id, skill.skillId]);
         }
         const [selected] = await db.execute(
           "UPDATE augment_offers SET status = 'SELECTED', selected_at = UTC_TIMESTAMP(3) WHERE id = ? AND status = 'PENDING'",
@@ -142,7 +151,7 @@ export async function createMysqlStorage(env) {
            FROM player_skills owned JOIN skills spec ON spec.id = owned.skill_id
            WHERE owned.run_player_id = ? AND owned.skill_id = ?`, [player.id, skillId]);
         if (!owned) throw new Error('Cannot assign a skill the player does not own');
-        const slots = owned.kind === 'ult' ? ['R'] : ['Q', 'W', 'E'];
+        const slots = owned.kind === 'ult' ? ['R'] : ['Q', 'E', 'C'];
         if (slot !== null && !slots.includes(slot)) throw new Error('Invalid skill slot');
         if (slot !== null) {
           await db.execute('UPDATE player_skills SET slot = NULL WHERE run_player_id = ? AND slot = ? AND id <> ?',
@@ -166,6 +175,28 @@ export async function createMysqlStorage(env) {
         await openAttempt(db, result.insertId, 1, 1);
         return result.insertId;
       });
+    },
+    async openGroundLoot({ runId, stage, userId, distancePx }) {
+      return transaction(async db => {
+        const [[run]] = await db.execute('SELECT id, version, status FROM runs WHERE id=? FOR UPDATE', [runId]);
+        const attempt = await recordClear(db, runId, stage);
+        await db.execute("UPDATE runs SET current_stage_id=?,status='REWARD' WHERE id=?", [stage, runId]);
+        const [[actor]] = await db.execute('SELECT id FROM run_players WHERE run_id=? AND user_id=?', [runId, userId]);
+        await db.execute("INSERT INTO rewards (run_id,attempt_id,kind) VALUES (?,?,'ITEM') ON DUPLICATE KEY UPDATE id=id", [runId, attempt]);
+        const [[entry]] = await db.execute('SELECT id FROM rewards WHERE attempt_id=?', [attempt]);
+        const reward = await readReward(db, runId, entry.id);
+        const old = rewardView(reward);
+        const drop = old.status === 'PENDING'
+          ? await openWeapon(db, { ...run, status: 'REWARD' }, actor, reward, { attemptId: attempt, distancePx })
+          : old;
+        const [[item]] = await db.execute(`SELECT i.id AS weaponDefId,i.name,i.rarity,i.asset_key AS assetKey,i.stats,c.code AS classId
+          FROM items i JOIN classes c ON c.id=i.class_id WHERE i.id=?`, [drop.itemId]);
+        return { ...drop, dbAttemptId: attempt, weapon: item ? { ...item.stats, ...item } : null };
+      });
+    },
+    async pickupGroundLoot({ runId, userId, rewardId, dbAttemptId, distancePx }) {
+      return pickupWeapon({ runId: String(runId), actorId: String(userId), requestId: randomUUID(), rewardId,
+        interaction: { attemptId: dbAttemptId, distancePx } });
     },
     async saveLoot(reward) {
       return transaction(async db => {
@@ -211,7 +242,7 @@ export async function createMysqlStorage(env) {
           const [updated] = await db.execute('UPDATE run_players SET class_id = ? WHERE id = ? AND class_id IS NULL',
             [classId, recipient.id]);
           if (updated.affectedRows !== 1) throw new Error('Player already has a class');
-          for (const skill of starterSkills(reward.classId)) {
+          for (const skill of starterSkills(reward.classId, false)) {
             await db.execute('INSERT INTO player_skills (run_player_id, skill_id, slot) VALUES (?, ?, ?)',
               [recipient.id, skill.skillId, skill.slot]);
           }

@@ -25,7 +25,7 @@ test('combo requires gauge, a tank barrier, and four connected heroes inside it'
   room.boss.hp -= Math.ceil(room.boss.maxHp * 0.3);
   players[3].x = 1200;
   assert.equal(startCombo(room, 'combo', emit), false);
-  players[3].x = 800;
+  players[3].x = 640;
   players[3].socketId = null;
   assert.equal(startCombo(room, 'combo', emit), false);
   players[3].socketId = 'fourth';
@@ -77,13 +77,13 @@ test('barrier blocks an attack inside its radius and leaving or timing out cance
   tick(room, 0.05, emit, () => 0.5);
   assert.equal(players[0].hp, 100);
   assert.equal(players[3].hp, 75);
-  players[3].x = 800;
+  players[3].x = 640;
   room.boss.hp = 110;
   assert.equal(startCombo(room, 'leaves', emit), true);
   players[3].x = 1200;
   updateCoop(room, emit);
   assert.equal(events.at(-1).reason, 'CONDITIONS_LOST');
-  players[3].x = 800;
+  players[3].x = 640;
   assert.equal(startCombo(room, 'timeout', emit), true);
   room.boss.elapsed += 3;
   updateCoop(room, emit);

@@ -2,18 +2,19 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { beginBoss, castBossSkill, damageBoss, tick } from '../src/combat.js';
 import { classes } from '../src/skills.js';
+import { queueUnitySkill, skillTimings } from '../src/unity-skills.js';
 
 test('weapon lifesteal heals only missing HP and sends the actual healing amount', () => {
   const room = { stage: 1 };
   beginBoss(room);
   room.boss.elapsed = 4;
   const player = {
-    userId: 1, x: 800, y: 480, hp: 95, maxHp: 100, totalDamage: 0,
+    userId: 1, x: 640, y: 480, hp: 95, maxHp: 100, totalDamage: 0,
     weapon: { vamp: 10 }, buffs: {},
   };
   const events = [];
   const emit = (name, event) => events.push([name, event]);
-  const aim = { x: 800, y: 380 };
+  const aim = { x: 640, y: 330 };
   assert.equal(damageBoss(room, player, aim, { damage: 100, range: 200 }, emit, () => 0.5), true);
   assert.equal(player.hp, 100);
   assert.deepEqual(events.map(([name, event]) => [name, event.target, event.amount, event.heal]), [
@@ -23,10 +24,12 @@ test('weapon lifesteal heals only missing HP and sends the actual healing amount
 });
 
 function encounter() {
-  const player = { userId: 1, socketId: 'player', x: 800, y: 455, hp: 100, maxHp: 100, mp: null,
+  const player = { userId: 1, socketId: 'player', x: 640, y: 455, hp: 100, maxHp: 100, mp: null,
     totalDamage: 0, deaths: 0, buffs: {}, cd: {}, attackCd: 0 };
   const room = { stage: 1, tick: 0, phaseTime: 0, stages: [], members: new Map([[player.userId, player]]) };
   beginBoss(room);
+  Object.assign(room.boss, { x: 800, y: 380 });
+  player.x = 800;
   room.boss.elapsed = 4;
   room.boss.nextAttack = Infinity;
   const events = [];
@@ -108,6 +111,8 @@ test('slime attacks use the announced ground target and the lord alternates atta
   const { player, room, events, advance } = encounter();
   room.stage = 20;
   beginBoss(room);
+  Object.assign(room.boss, { x: 800, y: 380 });
+  player.x = 800;
   room.boss.elapsed = 4;
   room.boss.nextAttack = 4;
   advance(0.05);
@@ -126,7 +131,7 @@ test('the second boss tier opens an augment window without spawning a standard c
   const { room, events, advance, player, emit } = encounter();
   room.stage = 20;
   beginBoss(room);
-  room.boss.elapsed = 4;
+  Object.assign(room.boss, { x: 800, y: 380, elapsed: 4 });
   room.boss.hp = 1;
   assert.equal(damageBoss(room, player, null, { damage: 10, range: 100 }, emit), true);
   advance(1.5);
@@ -139,6 +144,8 @@ test('the third-tier golem lord uses both rock patterns', () => {
   room.stage = 30;
   beginBoss(room);
   assert.equal(room.boss.maxHp, 1750);
+  Object.assign(room.boss, { x: 800, y: 380 });
+  player.x = 800;
   room.boss.elapsed = 4;
   room.boss.nextAttack = 4;
   advance(0.05);
@@ -156,6 +163,8 @@ test('ice spear slows movement on a hit and poison arrow ticks six times', () =>
   const { room, player, events, advance, cast } = encounter();
   room.stage = 21;
   beginBoss(room);
+  Object.assign(room.boss, { x: 800, y: 380 });
+  player.x = 800;
   room.boss.elapsed = 4;
   room.boss.nextAttack = Infinity;
   player.y = 680;
@@ -174,6 +183,8 @@ test('wolf king pounces at the announced point and howls without damaging nearby
   room.stage = 40;
   beginBoss(room);
   assert.equal(room.boss.maxHp, 2050);
+  Object.assign(room.boss, { x: 800, y: 380 });
+  player.x = 800;
   room.boss.elapsed = 4;
   room.boss.nextAttack = 4;
   player.y = 560;
@@ -262,4 +273,54 @@ test('bomb arrow explodes at its destination and hits once within its radius', (
   assert.equal(explosions.length, 1);
   assert.equal(explosions[0].x, 870);
   assert.equal(room.boss.hp, room.boss.maxHp - 155);
+});
+
+
+test('skeleton actions lock their landing point and the telegraph governs damage', () => {
+  const { player, room, advance, events } = encounter();
+  room.unityCombat = true;
+  beginBoss(room);
+  Object.assign(room.boss, { elapsed: 3.5, nextSkills: [Infinity] });
+  Object.assign(player, { x: room.boss.x + 48, y: room.boss.y });
+  advance(0.05);
+  const attack = events.find(event => event.type === 'monster:action');
+  assert.equal(attack.enemyId, 'boss');
+  assert.deepEqual(attack.act, { sk: 0, basic: true, t: 0, d: 3, ux: 1, uy: 0,
+    tx: player.x, ty: player.y, fs: 1 });
+  assert.equal(attack.tele.pts[0].x, attack.act.tx);
+  advance(0.5);
+  assert.equal(player.hp, 100);
+  advance(0.1);
+  assert.equal(player.hp, 94);
+  assert.equal(events.filter(event => event.type === 'fx:hit' && event.target === player.userId).length, 1);
+});
+
+test('skeleton priest summons limited minions with independent identities', () => {
+  const { player, room, advance, events } = encounter();
+  room.unityCombat = true;
+  room.stage = 7;
+  beginBoss(room);
+  Object.assign(room.boss, { elapsed: 5, nextBasic: Infinity });
+  Object.assign(player, { x: room.boss.x + 60, y: room.boss.y });
+  advance(1.55);
+  const summon = events.find(event => event.type === 'boss:summon');
+  assert.equal(summon.ids.length, 5);
+  assert.equal(new Set(summon.ids).size, 5);
+  assert.deepEqual(room.adds.map(add => [add.monsterId, add.mini, add.hp]), [[1, true, 80], [2, true, 80], [3, true, 80], [4, true, 80], [5, true, 80]]);
+  advance(8);
+  assert.equal(room.adds.length, 5);
+});
+
+test('Unity skill timings cover baked base and evolution IDs and use the selected hit frame', () => {
+  assert.equal(Object.keys(skillTimings).length, 40);
+  const { player, room, advance, emit } = encounter();
+  const fireball = classes.mage.find(skill => skill.id === 201);
+  const there = { x: room.boss.x, y: room.boss.y };
+  room.boss.hp = 500;
+  assert.equal(queueUnitySkill(room, player, there, fireball, { skillLevel: 1, isEvolved: true }, emit), true);
+  const first = skillTimings[201][1].hits[0];
+  advance(first - 0.1);
+  assert.equal(room.boss.hp, 500);
+  advance(0.15);
+  assert.ok(room.boss.hp < 500);
 });

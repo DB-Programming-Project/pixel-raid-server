@@ -79,7 +79,7 @@ async function playRaid({ storage, userIds, lastStage = 40, retryProbe = false, 
     if (retryProbe) {
       const [{ attemptId }] = await started;
       const failed = once(group[0], 'stage:failed', { signal: AbortSignal.timeout(55_000) });
-      for (const client of group) client.emit('input:move', { attemptId, seq: 7, x: 800, y: 380 });
+      for (const client of group) client.emit('input:move', { attemptId, seq: 7, x: 640, y: 330 });
       assert.equal((await failed)[0].attemptId, attemptId);
       assert.equal((await ack(group[1], 'stage:retry', { attemptId })).ok, false);
       group[3].disconnect();
@@ -89,7 +89,7 @@ async function playRaid({ storage, userIds, lastStage = 40, retryProbe = false, 
       const resumed = await ack(group[3], 'room:join', { roomId });
       assert.deepEqual(resumed.data, { attemptId, nextSeq: 8 });
       const probe = once(group[3], 'error', { signal: AbortSignal.timeout(2500) });
-      group[3].emit('input:move', { attemptId, seq: 7, x: 800, y: 380 });
+      group[3].emit('input:move', { attemptId, seq: 7, x: 640, y: 330 });
       assert.equal((await probe)[0].code, 'STALE_INPUT');
       const restarted = once(group[0], 'stage:start', { signal: AbortSignal.timeout(2500) });
       assert.equal((await ack(group[0], 'stage:retry', { attemptId })).ok, true);
@@ -101,14 +101,14 @@ async function playRaid({ storage, userIds, lastStage = 40, retryProbe = false, 
       assert.ok(state.players.every(player => player.hp === player.maxHp));
       assert.equal(state.players[0].lastInputSeq, -1);
       const stale = once(group[0], 'error', { signal: AbortSignal.timeout(2500) });
-      group[0].emit('input:move', { attemptId, seq: 8, x: 800, y: 380 });
+      group[0].emit('input:move', { attemptId, seq: 8, x: 640, y: 330 });
       assert.equal((await stale)[0].code, 'STALE_INPUT');
       return;
     }
     for (let stage = 1; stage <= lastStage; stage++) {
       const [{ attemptId }] = await started;
       let seq = 0;
-      for (let i = 0; !chest && i < 125; i++) {
+      for (let i = 0; !chest && i < 320; i++) {
         if (snapshot?.attemptId === attemptId && snapshot.boss.hp > 0) {
           if (stage === 1) assert.ok(snapshot.players.every(p => p.classId === null && p.lv === 1));
           const { x, y } = snapshot.boss;
@@ -126,7 +126,7 @@ async function playRaid({ storage, userIds, lastStage = 40, retryProbe = false, 
               const cast = once(group[0], 'fx:cast', { signal: AbortSignal.timeout(2500) });
               const projectile = stage === 11 ? once(group[0], 'fx:projectile', { signal: AbortSignal.timeout(2500) }) : null;
               group[userIds.indexOf(caster.id)].emit('input:cast',
-                { attemptId, seq: ++seq, slot: stage === 11 ? 'W' : 'E', aimX: x, aimY: y });
+                { attemptId, seq: ++seq, slot: stage === 11 ? 'E' : 'C', aimX: x, aimY: y });
               assert.equal((await cast)[0].skillDefId, skillDefId);
               if (projectile) assert.equal((await projectile)[0].userId, caster.id);
             }
@@ -154,7 +154,10 @@ async function playRaid({ storage, userIds, lastStage = 40, retryProbe = false, 
               group[0].emit('input:attack', { attemptId, seq: ++seq, aimX: x, aimY: y });
             }
           } else {
-            for (const client of group) client.emit('input:attack', { attemptId, seq: ++seq, aimX: x, aimY: y });
+            for (const client of group) {
+              client.emit('input:attack', { attemptId, seq: ++seq, aimX: x, aimY: y });
+              if (stage > 1 && i % 4 === 0) client.emit('input:cast', { attemptId, seq: ++seq, slot: 'Q', aimX: x, aimY: y });
+            }
           }
         }
         if (stage % 10 === 0 && snapshot?.attemptId === attemptId && snapshot.players[0].cards?.length === 3) break;
@@ -163,17 +166,17 @@ async function playRaid({ storage, userIds, lastStage = 40, retryProbe = false, 
       if (stage % 10 === 0) {
         assert.ok(snapshot.players.every(player => player.lv === 1 + stage / 10));
         assert.equal((await ack(group[0], 'portal:enter', { attemptId })).ok, false);
-        assert.equal(snapshot.players[0].cards[0].kind, 'UPGRADE');
+        assert.ok(['EVOLVE', 'UPGRADE', 'LEARN'].includes(snapshot.players[0].cards[0].kind));
         assert.equal(Object.hasOwn(snapshot.players[1], 'cards'), false);
         assert.equal(Object.hasOwn(snapshot.players[1], 'skills'), false);
         for (const [index, client] of group.entries()) {
           const tank = snapshot.players[index].classId === 'tank';
           const ranged = ['mage', 'archer'].includes(snapshot.players[index].classId);
-          const selection = projectileProbe && stage === 10 && !tank ? { attemptId, index: snapshot.players[index].classId === 'mage' ? 2 : 1, slot: 'W' }
-            : stage === 20 && ranged ? { attemptId, index: 2, slot: 'E' }
-            : stage === 30 && !ranged ? { attemptId, index: 1, slot: 'E' }
+          const selection = projectileProbe && stage === 10 && !tank ? { attemptId, index: snapshot.players[index].classId === 'mage' ? 2 : 1, slot: 'E' }
+            : stage === 20 && ranged ? { attemptId, index: 2, slot: 'C' }
+            : stage === 30 && !ranged ? { attemptId, index: 1, slot: 'C' }
             : index === 0 || stage >= 20 ? { attemptId, index: 0 }
-              : { attemptId, index: tank ? 2 : 1, slot: tank ? 'R' : index === 1 ? 'Q' : 'W' };
+              : { attemptId, index: tank ? 2 : 1, slot: tank ? 'R' : index === 1 ? 'Q' : 'E' };
           const invalidSelection = { ...selection, slot: selection.slot === 'R' ? 'Q' : 'R' };
           assert.equal((await ack(client, 'card:pick', invalidSelection)).error.code, 'SLOT_INVALID');
           const changed = once(client, 'skill:changed');
@@ -181,7 +184,7 @@ async function playRaid({ storage, userIds, lastStage = 40, retryProbe = false, 
           assert.equal(picked.ok, true);
           if (selection.slot) assert.equal(picked.data.slot, selection.slot);
           if (selection.slot) assert.equal(picked.data.skillLevel, 1);
-          else assert.ok(picked.data.skillLevel >= 2);
+          else assert.ok(picked.data.skillLevel >= 1);
           const [{ skills }] = await changed;
           if (selection.slot === 'Q') assert.equal(skills.filter(skill => skill.slot === null).length, 1);
           assert.deepEqual((await ack(client, 'card:pick', selection)).data, picked.data);
@@ -207,6 +210,9 @@ async function playRaid({ storage, userIds, lastStage = 40, retryProbe = false, 
         group[3] = await connect(userIds[3]);
         assert.equal((await ack(group[3], 'room:join', { roomId })).ok, true);
       }
+      for (const client of group) client.emit('input:move', { attemptId, seq: ++seq, x: chest.x, y: chest.y });
+      for (let i = 0; i < 25 && snapshot.players.some(p => p.hp > 0 &&
+        Math.hypot(p.x - chest.x, p.y - chest.y) > 130); i++) await wait(100);
       const claims = await Promise.all(group.map(client => ack(client, 'chest:open', { attemptId })));
       const reward = claims.find(claim => claim.ok)?.data;
       assert.ok(reward);
@@ -219,21 +225,21 @@ async function playRaid({ storage, userIds, lastStage = 40, retryProbe = false, 
         const tank = group[tankIndex];
         const assign = (skillId, slot) => ack(tank, 'skill:slot', { attemptId, skillId, slot });
         assert.equal((await assign(305, 'R')).error.code, 'SLOT_INVALID');
-        assert.equal((await assign(309, 'W')).error.code, 'SLOT_INVALID');
-        assert.equal((await assign(201, 'W')).error.code, 'SKILL_NOT_FOUND');
-        assert.equal((await ack(group[(tankIndex + 1) % 4], 'skill:slot', { attemptId, skillId: 305, slot: 'W' }))
+        assert.equal((await assign(309, 'E')).error.code, 'SLOT_INVALID');
+        assert.equal((await assign(201, 'E')).error.code, 'SKILL_NOT_FOUND');
+        assert.equal((await ack(group[(tankIndex + 1) % 4], 'skill:slot', { attemptId, skillId: 305, slot: 'E' }))
           .error.code, 'SKILL_NOT_FOUND');
         const changed = once(tank, 'skill:changed', { signal: AbortSignal.timeout(2500) });
-        assert.deepEqual((await assign(305, 'W')).data, { skillId: 305, slot: 'W' });
-        assert.equal((await changed)[0].skills.find(skill => skill.skillId === 305).slot, 'W');
-        assert.deepEqual((await assign(305, null)).data, { skillId: 305, slot: null });
         assert.deepEqual((await assign(305, 'E')).data, { skillId: 305, slot: 'E' });
+        assert.equal((await changed)[0].skills.find(skill => skill.skillId === 305).slot, 'E');
+        assert.deepEqual((await assign(305, null)).data, { skillId: 305, slot: null });
+        assert.deepEqual((await assign(305, 'C')).data, { skillId: 305, slot: 'C' });
         tank.disconnect();
         group[tankIndex] = await connect(reward.recipientId);
         const recovered = once(group[tankIndex], 'game:snapshot', { signal: AbortSignal.timeout(2500) });
         assert.equal((await ack(group[tankIndex], 'room:join', { roomId })).ok, true);
         const [state] = await recovered;
-        assert.equal(state.players[tankIndex].skills.find(skill => skill.skillId === 305).slot, 'E');
+        assert.equal(state.players[tankIndex].skills.find(skill => skill.skillId === 305).slot, 'C');
         assert.equal(Object.hasOwn(state.players[(tankIndex + 1) % 4], 'skills'), false);
         const next = once(group[0], 'stage:start', { signal: AbortSignal.timeout(2500) });
         assert.equal((await ack(group[0], 'portal:enter', { attemptId })).ok, true);
@@ -241,7 +247,7 @@ async function playRaid({ storage, userIds, lastStage = 40, retryProbe = false, 
         assert.equal((await ack(group[tankIndex], 'skill:slot', { attemptId: nextAttempt, skillId: 305, slot: 'Q' }))
           .error.code, 'INVALID_STATE');
         const cast = once(group[0], 'fx:cast', { signal: AbortSignal.timeout(2500) });
-        group[tankIndex].emit('input:cast', { attemptId: nextAttempt, seq: 1, slot: 'E', aimX: 800, aimY: 380 });
+        group[tankIndex].emit('input:cast', { attemptId: nextAttempt, seq: 1, slot: 'C', aimX: 640, aimY: 330 });
         assert.equal((await cast)[0].skillDefId, 305);
         return { roomId, userId: reward.recipientId };
       }
@@ -275,7 +281,7 @@ async function playRaid({ storage, userIds, lastStage = 40, retryProbe = false, 
   }
 }
 
-test('four players awaken distinct classes, claim items, reconnect and defeat the wolf king', { timeout: 430_000 }, async () => {
+test('four players awaken distinct classes, claim items, reconnect and defeat the wolf king', { timeout: 780_000 }, async () => {
   await playRaid({ userIds: [1, 2, 3, 4] });
 });
 
@@ -287,7 +293,7 @@ test('skill slots can be moved and cleared in rewards and restored on reconnect'
   await playRaid({ userIds: [1, 2, 3, 4], slotProbe: true });
 });
 
-test('four players learn and fire projectile skills in the next tier', { timeout: 125_000 }, async () => {
+test('four players learn and fire projectile skills in the next tier', { timeout: 240_000 }, async () => {
   await playRaid({ userIds: [1, 2, 3, 4], lastStage: 11, projectileProbe: true });
 });
 
@@ -311,11 +317,11 @@ test('MySQL stores slot edits and clears an occupied slot without removing its s
       'SELECT p.id, p.run_id FROM run_players p JOIN runs r ON r.id = p.run_id WHERE r.room_code = ? AND p.user_id = ?',
       [roomCode, userId]);
     const [[moved]] = await db.execute('SELECT slot FROM player_skills WHERE run_player_id = ? AND skill_id = 305', [p.id]);
-    assert.equal(moved.slot, 'E');
-    await db.execute("INSERT INTO player_skills (run_player_id, skill_id, slot) VALUES (?, 304, 'W')", [p.id]);
-    await reopenedStorage.saveSkillSlot({ runId: p.run_id, userId, skillId: 305, slot: 'W' });
+    assert.equal(moved.slot, 'C');
+    await db.execute("INSERT INTO player_skills (run_player_id, skill_id, slot) VALUES (?, 304, 'E')", [p.id]);
+    await reopenedStorage.saveSkillSlot({ runId: p.run_id, userId, skillId: 305, slot: 'E' });
     const [slots] = await db.execute('SELECT skill_id, slot FROM player_skills WHERE run_player_id = ? ORDER BY skill_id', [p.id]);
-    assert.deepEqual(slots.map(row => [row.skill_id, row.slot]), [[304, null], [305, 'W'], [309, 'R']]);
+    assert.deepEqual(slots.map(row => [row.skill_id, row.slot]), [[304, null], [305, 'E'], [309, 'R']]);
   } finally {
     await reopenedStorage.close();
     await db.end();

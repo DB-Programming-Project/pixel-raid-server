@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { clampPosition, distance } from '../src/combat.js';
 import { test } from 'node:test';
 import { createRaid } from '../src/raid.js';
 import { createMemoryStorage } from '../src/storage.js';
@@ -57,6 +58,25 @@ function makeParty(t) {
   return { storage, start, connect, step: () => t.mock.timers.tick(50) };
 }
 
+function exposed(tele, player) {
+  if (!tele) return false;
+  if (tele.shape === 'circle') return distance(player, tele) <= tele.r + 25;
+  if (tele.shape === 'circles') return tele.pts.some(point => distance(player, point) <= point.r + 25);
+  if (tele.shape !== 'lines') return false;
+  const angle = tele.angles[0], dx = player.x - tele.x, dy = player.y - tele.y;
+  const along = dx * Math.cos(angle) + dy * Math.sin(angle);
+  return along >= -25 && along <= tele.len + 25 && Math.abs(dx * Math.sin(angle) - dy * Math.cos(angle)) <= tele.width / 2 + 25;
+}
+
+function combatTarget(player, enemy, index) {
+  if (exposed(enemy.tele, player)) {
+    const paths = [[-120,0],[120,0],[0,-120],[0,120]].map(([x,y]) => clampPosition(player.x + x, player.y + y));
+    return paths.filter(pos => !exposed(enemy.tele, pos)).sort((a,b) => distance(a, enemy) - distance(b, enemy))[0] ?? player;
+  }
+  const ranged = player.classId === 'mage' || player.classId === 'archer';
+  return clampPosition(enemy.x + (index % 2 ? -1 : 1) * (ranged ? 165 : 31), enemy.y);
+}
+
 test('local raid rules support four players from 1-1 through the 4-10 reward', async t => {
   const { start, step, storage } = makeParty(t);
   const { party, host } = await start();
@@ -68,15 +88,19 @@ test('local raid rules support four players from 1-1 through the 4-10 reward', a
     assert.equal(startEvent.stage, stage);
     const { attemptId } = startEvent;
     let seq = 0;
-    for (let frame = 0; frame < 450; frame++) {
+    for (let frame = 0; frame < (stage === 10 ? 14000 : 1800); frame++) {
       const snap = host.events.get('game:snapshot');
       if (snap?.attemptId === attemptId && snap.phase === 'loot' &&
           (stage % 10 !== 0 || snap.players[0].cards)) break;
       if (frame % 4 === 0 && snap?.attemptId === attemptId && snap.boss.hp > 0) {
         const { x, y } = snap.boss;
-        for (const socket of party) {
-          await socket.input('input:move', { attemptId, seq: ++seq, x, y });
+        for (const [index, socket] of party.entries()) {
+          const player = snap.players[index];
+          if (!player.hp) continue;
+          const target = stage === 10 ? combatTarget(player, snap.enemies[0], index) : { x, y };
+          await socket.input('input:move', { attemptId, seq: ++seq, x: Math.round(target.x), y: Math.round(target.y) });
           await socket.input('input:attack', { attemptId, seq: ++seq, aimX: x, aimY: y });
+          await socket.input('input:cast', { attemptId, seq: ++seq, slot: 'Q', aimX: x, aimY: y });
         }
       }
       step();
@@ -89,6 +113,9 @@ test('local raid rules support four players from 1-1 through the 4-10 reward', a
         assert.equal((await socket.request('card:pick', { attemptId, index: 0 })).ok, true);
       }
     } else {
+      const chest = host.events.get('chest:spawn');
+      for (const socket of party) await socket.input('input:move', { attemptId, seq: ++seq, x: chest.x, y: chest.y });
+      for (let i = 0; i < 45; i++) step();
       let reward;
       for (const socket of party) {
         const result = await socket.request('chest:open', { attemptId });
@@ -111,7 +138,7 @@ test('a disconnected player can rejoin a failed stage and retry with a new seque
   const { start, step, connect } = makeParty(t);
   const { roomId, host, party } = await start();
   const { attemptId } = host.events.get('stage:start');
-  for (const socket of party) await socket.input('input:move', { attemptId, seq: 7, x: 800, y: 380 });
+  for (const socket of party) await socket.input('input:move', { attemptId, seq: 7, x: 640, y: 330 });
   for (let frame = 0; frame < 1200 && !host.events.get('stage:failed'); frame++) step();
   assert.equal(host.events.get('stage:failed').attemptId, attemptId);
   await party[3].disconnect();
@@ -120,8 +147,28 @@ test('a disconnected player can rejoin a failed stage and retry with a new seque
   assert.deepEqual((await reconnected.request('room:join', { roomId })).data, { attemptId, nextSeq: 8 });
   assert.equal((await host.request('stage:retry', { attemptId })).ok, true);
   assert.notEqual(host.events.get('stage:start').attemptId, attemptId);
-  await reconnected.input('input:move', { attemptId, seq: 8, x: 800, y: 380 });
+  await reconnected.input('input:move', { attemptId, seq: 8, x: 640, y: 330 });
   assert.equal(reconnected.events.get('error').code, 'STALE_INPUT');
   step();
   assert.ok(host.events.get('game:snapshot').players.every(p => p.hp === p.maxHp));
+});
+
+test('Unity movement normalizes diagonals, stops on release and includes the enemy array', async t => {
+  const { start, step } = makeParty(t);
+  const { host } = await start();
+  const { attemptId } = host.events.get('stage:start');
+  for (let i = 0; i < 4; i++) step();
+  const initial = host.events.get('game:snapshot');
+  assert.equal(initial.enemies[0].monsterId, 1);
+  assert.equal(initial.enemies[0].alive, true);
+  await host.input('input:move', { attemptId, seq: 1, dx: 1, dy: -1 });
+  for (let i = 0; i < 4; i++) step();
+  const moved = host.events.get('game:snapshot').players[0];
+  assert.ok(Math.abs(moved.x - initial.players[0].x + moved.y - initial.players[0].y) <= 1);
+  assert.ok(moved.x > initial.players[0].x);
+  await host.input('input:move', { attemptId, seq: 2, dx: 0, dy: 0 });
+  for (let i = 0; i < 8; i++) step();
+  const stopped = host.events.get('game:snapshot').players[0];
+  assert.equal(stopped.x, moved.x);
+  assert.equal(stopped.y, moved.y);
 });
