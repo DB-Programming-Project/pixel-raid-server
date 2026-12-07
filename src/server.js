@@ -48,7 +48,8 @@ export function createGameServer({ secret, storage = createMemoryStorage(), orig
   });
   const raid = createRaid(io, storage, options);
   app.disable('x-powered-by');
-  if (api) mountApi(app, { secret, ...api });
+  if (api) mountApi(app, { secret, getRewardInteraction: raid.getRewardInteraction,
+    onCommitted: raid.onRewardCommitted, ...api });
   app.use(express.json({ limit: '8kb' }));
   app.get('/health', (_, res) => res.json({ ok: true, status: 'ok' }));
   app.get('/ready', async (_, res) => {

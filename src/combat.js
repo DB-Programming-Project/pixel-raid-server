@@ -36,21 +36,11 @@ export const patterns = {
   roar: { warn: 0.8, act: 1.4, range: 620, interval: 1.4, slow: 3 },
 };
 
-export function insideBarrier(room, player) {
-  if (!room.barrier || room.boss.elapsed >= room.barrier.expiresAt) return false;
-  const owner = room.members.get(room.barrier.ownerId);
-  return Boolean(owner?.socketId && owner.hp > 0 && distance(room.barrier, player) <= room.barrier.radius);
-}
-
 export function resetStage(room) {
   room.phase = 'combat';
   room.reward = null;
   room.boss = null;
   room.chest = null;
-  room.barrier = null;
-  room.combo = null;
-  room.coopGaugeSpent = 0;
-  room.coopDamage = 0;
   room.phaseTime = 0;
   [...room.members.values()].forEach((p, i) => {
     if (p.left) return;
@@ -61,6 +51,7 @@ export function resetStage(room) {
     p.seq = -1;
     p.inputs = [];
     p.attackCd = 0;
+    p.attackMotion = 0;
     p.castLockedUntil = 0;
     p.castMotion = null;
     p.shield = 0;
@@ -84,6 +75,29 @@ export function beginBoss(room) {
   room.skillHits = [];
   room.projectiles = [];
   return { stage: room.stage, bossMaxHp: maxHp, spawnIn: 2.6 };
+}
+
+export function beginPractice(room, random) {
+  const available = [1, 2, 3, 4, 5, 8, 9];
+  room.practiceWave = (room.practiceWave ?? 0) + 1;
+  const enemies = Array.from({ length: 4 }, (_, i) => {
+    const [monsterId] = available.splice(Math.floor(random() * available.length), 1);
+    const enemy = { id: 'practice-' + room.practiceWave + '-' + i, x: 820 + (i % 2) * 160,
+      y: 280 + Math.floor(i / 2) * 180, elapsed: 0, state: 'idle', anim: 'idle' };
+    initSkeleton(enemy, monsterId);
+    Object.assign(enemy, { hp: 400, maxHp: 400, damage: Math.round(enemy.damage * 0.4), damageScale: 0.4 });
+    return enemy;
+  });
+  [room.boss, ...room.adds] = enemies;
+  room.skillHits = [];
+  room.projectiles = [];
+  room.phase = 'combat';
+  room.phaseTime = 0;
+  for (const player of room.members.values()) {
+    player.castMotion = null;
+    player.castLockedUntil = 0;
+  }
+  return { stage: room.stage, spawnIn: 0 };
 }
 
 function move(entity, to, amount) {
@@ -127,6 +141,7 @@ export function tick(room, dt, emit, random = Math.random) {
     for (const key of Object.keys(p.cd)) p.cd[key] = Math.max(0, p.cd[key] - dt);
     for (const key of Object.keys(p.buffs)) p.buffs[key] = Math.max(0, p.buffs[key] - dt);
     p.attackCd = Math.max(0, p.attackCd - dt);
+    p.attackMotion = Math.max(0, (p.attackMotion ?? 0) - dt);
     if (p.mp !== null) p.mp = Math.min(p.maxMp ?? 100, p.mp + 5 * dt);
     const cast = p.castMotion;
     if (cast && room.phase === 'combat' && p.hp > 0) {
@@ -153,6 +168,10 @@ export function tick(room, dt, emit, random = Math.random) {
       if (distance(p, p.target) < 1) p.target = null;
     }
   }
+  if (room.phase === 'practice-rest') {
+    if (room.phaseTime + 1e-9 >= 1.5) beginPractice(room, random);
+    return;
+  }
   if (room.phase === 'cleared' && room.phaseTime >= 1.4) {
     room.phase = 'loot';
     if (!isBossStage(room.stage)) {
@@ -170,13 +189,16 @@ export function tick(room, dt, emit, random = Math.random) {
     else if (hit.aim) {
       const enemies = activeEnemies(room).sort((a, b) => distance(hit.player, a) - distance(hit.player, b));
       const targets = enemies.filter(enemy => basicAttackHits(enemy, hit.player, hit.aim, hit.stats));
-      const selected = hit.stats.ranged ? targets.slice(0, 1) : targets;
+      const pointed = hit.stats.ranged ? targets.filter(enemy => clickHitsBody(enemy, hit.aim)) : [];
+      const selected = !hit.stats.ranged ? targets : pointed.length ? pointed.sort((a, b) =>
+        bodyClickDistance(a, hit.aim) - bodyClickDistance(b, hit.aim)).slice(0, 1)
+        : targets.sort((a, b) => rayContact(a, hit.player, hit.aim) - rayContact(b, hit.player, hit.aim)).slice(0, 1);
       for (const enemy of selected) damageEnemy(room, enemy, hit.player, null, hit, emit, random);
     } else damageBoss(room, hit.player, null, hit, emit, random);
     if (room.phase !== 'combat') return;
   }
   advanceProjectiles(room, dt, emit, random);
-  if (room.phase !== 'combat' || boss.elapsed < 2.6) return;
+  if (room.phase !== 'combat' || (room.mode !== 'PRACTICE' && boss.elapsed < 2.6)) return;
   const targets = [...room.members.values()].filter(p => !p.left && p.hp > 0);
   if (room.unityCombat && room.stage <= 10) {
     const hurt = (player, amount, source) => hurtPlayer(room, player, amount, source, emit);
@@ -184,7 +206,7 @@ export function tick(room, dt, emit, random = Math.random) {
       if (enemy !== boss) enemy.elapsed += dt;
       stepSkeleton(room, enemy, dt, targets, hurt, emit, clampPosition, move);
     }
-    if (boss.hp <= 0) finishCombat(room, emit);
+    if (room.mode === 'PRACTICE' ? !activeEnemies(room).length : boss.hp <= 0) finishCombat(room, emit);
     return;
   }
   if (boss.elapsed < (boss.stunUntil ?? 0)) return;
@@ -213,7 +235,7 @@ export function tick(room, dt, emit, random = Math.random) {
       if (distance(p.impact ?? boss, player) > spec.range) continue;
       const angle = Math.atan2(player.y - boss.y, player.x - boss.x);
       if (p.kind === 'fire' && Math.cos(angle - p.angle) < Math.cos(Math.PI / 6)) continue;
-      if (insideBarrier(room, player) || player.buffs.dashInvulnerable > 0) continue;
+      if (player.buffs.dashInvulnerable > 0) continue;
       if (spec.slow) {
         player.buffs.slow = Math.max(player.buffs.slow ?? 0, spec.slow);
         continue;
@@ -269,7 +291,7 @@ export function activeEnemies(room) {
 }
 
 function hurtPlayer(room, player, amount, sourceId, emit, linked = false) {
-  if (insideBarrier(room, player) || player.buffs.dashInvulnerable > 0) return;
+  if (player.buffs.dashInvulnerable > 0) return;
   const cast = player.castMotion;
   if (cast?.invuln.length) {
     const elapsed = room.boss.elapsed - cast.at;
@@ -302,6 +324,22 @@ function hurtPlayer(room, player, amount, sourceId, emit, linked = false) {
   emit('player:dead', { userId: player.userId });
 }
 
+function bodyClickDistance(enemy, aim) {
+  return Math.hypot(aim.x - enemy.x, aim.y - Math.max(enemy.y - 72, Math.min(enemy.y, aim.y)));
+}
+
+function clickHitsBody(enemy, aim) {
+  return bodyClickDistance(enemy, aim) <= (enemy.radius ?? 28) + 26;
+}
+
+function rayContact(enemy, player, aim) {
+  const angle = Math.atan2(aim.y - (player.y - 32), aim.x - player.x);
+  const dx = enemy.x - player.x, dy = enemy.y - player.y;
+  const along = dx * Math.cos(angle) + dy * Math.sin(angle);
+  const offset = dx * Math.sin(angle) - dy * Math.cos(angle);
+  return Math.max(0, along - Math.sqrt(Math.max(0, (enemy.radius ?? 28) ** 2 - offset ** 2)));
+}
+
 function basicAttackHits(boss, player, aim, stats) {
   const radius = boss.radius ?? 28;
   if (!stats.ranged) {
@@ -311,8 +349,7 @@ function basicAttackHits(boss, player, aim, stats) {
     return d <= stats.range + 16 + 12 + radius && (d <= radius || Math.cos(angle - targetAngle) >= Math.cos(1));
   }
   if (distance(player, boss) > stats.range + radius) return false;
-  const bodyY = Math.max(boss.y - 72, Math.min(boss.y, aim.y));
-  if (Math.hypot(aim.x - boss.x, aim.y - bodyY) <= radius + 26) return true;
+  if (clickHitsBody(boss, aim)) return true;
   const dy = aim.y - (player.y - 32);
   const dx = aim.x - player.x;
   const angle = Math.atan2(dy, dx);
@@ -328,6 +365,7 @@ export function queueBasicAttack(room, player, aim) {
   const damage = stats.damage + (player.weapon?.atk ?? 0) * 0.45 + (player.level - 1) * 2;
   const unassigned = player.classId === null;
   player.attackCd = unassigned ? 0.95 : 0.7;
+  player.attackMotion = unassigned ? 0.55 : 0.48;
   for (const delay of unassigned ? [0.2, 0.55] : [0.2]) {
     room.skillHits.push({ player, aim, stats, at: room.boss.elapsed + delay, damage, range: Infinity, basic: true });
   }
@@ -405,7 +443,7 @@ export function damageBoss(room, player, aim, spec, emit, random = Math.random) 
 }
 
 export function damageEnemy(room, boss, player, aim, spec, emit, random = Math.random) {
-  if (room.phase !== 'combat' || boss.hp <= 0 || room.boss.elapsed < 3.5 || distance(player, boss) > spec.range ||
+  if (room.phase !== 'combat' || boss.hp <= 0 || (room.mode !== 'PRACTICE' && room.boss.elapsed < 3.5) || distance(player, boss) > spec.range ||
       (aim && distance(boss, aim) > 110)) return false;
   const crit = random() < (player.weapon?.crit ?? 0) / 100;
   const damage = Math.min(boss.hp, Math.round(spec.damage * (1 - (boss.damageReduction ?? 0)) * (spec.raw || spec.basic ? 1 : 1 + (player.weapon?.atk ?? 0) / 100) *
@@ -423,11 +461,18 @@ export function damageEnemy(room, boss, player, aim, spec, emit, random = Math.r
   }
   if (boss.hp > 0) return true;
   Object.assign(boss, { state: 'dead', action: null, telegraph: null });
-  if (boss === room.boss) finishCombat(room, emit);
+  if (room.mode === 'PRACTICE' ? !activeEnemies(room).length : boss === room.boss) finishCombat(room, emit);
   return true;
 }
 
 function finishCombat(room, emit) {
+  if (room.mode === 'PRACTICE') {
+    room.skillHits.length = 0;
+    room.projectiles.length = 0;
+    room.phase = 'practice-rest';
+    room.phaseTime = 0;
+    return;
+  }
   const boss = room.boss;
   for (const add of room.adds ?? []) Object.assign(add, { hp: 0, state: 'dead', action: null, telegraph: null });
   room.skillHits.length = 0;

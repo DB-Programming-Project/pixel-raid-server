@@ -301,7 +301,7 @@ mysqlTest('4인 동시 입장, 준비, 반복 요청, 동시 보상, 증강, 실
     if (stage < 10) {
       await expectError(advanceAfterReward(clearedAttempt), 'ADVANCE_DELAY');
       // 실제 시간 대기 없이 저장소의 2.5초 경계를 통과시킨다.
-      await query(fixtureDb, 'UPDATE rewards SET claimed_at=UTC_TIMESTAMP(3)-INTERVAL 3 SECOND WHERE attempt_id=?', [attempt.attemptId]);
+      await query(fixtureDb, 'UPDATE rewards SET claimed_at=UTC_TIMESTAMP(3)-INTERVAL 6 SECOND WHERE attempt_id=?', [attempt.attemptId]);
     }
     attempt = await advanceAfterReward(clearedAttempt);
     assert.deepEqual(await advanceAfterReward(clearedAttempt), attempt);
@@ -339,10 +339,10 @@ mysqlTest('증강은 Q→E→C를 저장하고 R을 비워 두며 재접속·재
   const { id: playerId } = await one(pool, 'SELECT id FROM run_players WHERE run_id=?', [runId]);
   const learns = [
     { skillId: 101, key: 'Q', stored: 'Q' },
-    { skillId: 102, key: 'E', stored: 'W' },
-    { skillId: 103, key: 'C', stored: 'E' },
+    { skillId: 102, key: 'E', stored: 'E' },
+    { skillId: 103, key: 'C', stored: 'C' },
     { skillId: 109, key: 'R', stored: 'R' },
-    { skillId: 104, key: 'C', stored: 'E', replace: true },
+    { skillId: 104, key: 'C', stored: 'C', replace: true },
   ];
   for (const [index, learn] of learns.entries()) {
     const stageId = (index + 1) * 10;

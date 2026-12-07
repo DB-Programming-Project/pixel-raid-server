@@ -62,9 +62,7 @@ function begin(enemy, sk, basic, d, fs, emit, hits) {
   Object.assign(enemy, { action, direction, dir: [2, 6, 4, 0][d], state: 'warn', anim: 'attack', lockUntil: 0, basicWait: 0 });
   enemy.telegraph = shapeFor(enemy, action, 0, true);
   emit('monster:action', { enemyId: enemy.id, act: enemyAction(enemy), tele: enemy.telegraph });
-  emit('boss:attack', { kind, enemyId: enemy.id, x: action.tx, y: action.ty,
-    basic, sk, originX: enemy.x, originY: enemy.y, angle: Math.atan2(uy, ux), warn: duration * hits[0].p,
-    act: duration * (1 - hits[0].p), range: hits[0].r ?? (hits[0].width ?? 0) / 2 });
+
 }
 
 function summon(room, enemy, count, clamp, emit) {
@@ -93,7 +91,7 @@ function stepAction(room, enemy, action, dt, players, hurt, emit, clamp) {
       const shape = shapeFor(enemy, action, i);
       for (const player of players) {
         if (player.hp <= 0 || !inShape(shape, player)) continue;
-        hurt(player, hit.dmg, enemy.id);
+        hurt(player, action.basic ? hit.dmg : Math.round(hit.dmg * (enemy.damageScale ?? 1)), enemy.id);
         if (hit.push) Object.assign(player, clamp(player.x + action.ux * hit.push, player.y + action.uy * hit.push));
       }
     }
@@ -108,7 +106,7 @@ function stepAction(room, enemy, action, dt, players, hurt, emit, clamp) {
       const radius = Math.hypot(player.x - enemy.x, (player.y - enemy.y) / 0.49);
       if (player.hp <= 0 || action.ringHits.has(key) || Math.abs(radius - (12 + 77 * u)) > 20) continue;
       action.ringHits.add(key);
-      hurt(player, hit.dmg, enemy.id);
+      hurt(player, action.basic ? hit.dmg : Math.round(hit.dmg * (enemy.damageScale ?? 1)), enemy.id);
     }
   }
   const next = action.hits[action.next];

@@ -55,7 +55,7 @@ function makeParty(t) {
     assert.equal((await party[0].request('game:start')).ok, true);
     return { roomId, party, host: party[0] };
   }
-  return { storage, start, connect, step: () => t.mock.timers.tick(50) };
+  return { storage, raid, start, connect, step: () => t.mock.timers.tick(50) };
 }
 
 function exposed(tele, player) {
@@ -77,13 +77,14 @@ function combatTarget(player, enemy, index) {
   return clampPosition(enemy.x + (index % 2 ? -1 : 1) * (ranged ? 165 : 31), enemy.y);
 }
 
-test('local raid rules support four players from 1-1 through the 4-10 reward', async t => {
-  const { start, step, storage } = makeParty(t);
-  const { party, host } = await start();
+test('local raid rules support four players from 1-1 through 1-10 and into practice', async t => {
+  const { start, step, storage, raid, connect } = makeParty(t);
+  const { party, roomId } = await start();
+  let host = party[0];
   assert.equal((await party[1].request('chat', { message: '  hello raid  ' })).ok, true);
   assert.equal(host.events.get('chat').message, 'hello raid');
   assert.equal((await party[1].request('chat', { message: 'too fast' })).error.code, 'RATE_LIMIT');
-  for (let stage = 1; stage <= 40; stage++) {
+  for (let stage = 1; stage <= 10; stage++) {
     const startEvent = host.events.get('stage:start');
     assert.equal(startEvent.stage, stage);
     const { attemptId } = startEvent;
@@ -115,23 +116,65 @@ test('local raid rules support four players from 1-1 through the 4-10 reward', a
     } else {
       const chest = host.events.get('chest:spawn');
       for (const socket of party) await socket.input('input:move', { attemptId, seq: ++seq, x: chest.x, y: chest.y });
-      for (let i = 0; i < 45; i++) step();
+      for (let i = 0; i < 90; i++) step();
       let reward;
-      for (const socket of party) {
+      if (stage === 5) {
+        storage.prepareGroundReward = async () => ({ rewardId: attemptId, attemptId });
+        step(); await Promise.resolve(); await Promise.resolve();
+        const request = { runId: 1, actorId: 1, rewardId: attemptId, attemptId };
+        const interaction = raid.getRewardInteraction(request);
+        assert.ok(interaction?.distancePx <= 60);
+        assert.equal(raid.getRewardInteraction({ ...request, attemptId: 'stale' }), null);
+        const classes = host.events.get('game:snapshot').players.filter(p => p.hp > 0).map(p => p.classId);
+        reward = await storage.openGroundLoot({ attemptId, classes, userId: 1, random: () => 0.5 });
+        storage.readGroundLoot = async () => reward;
+        await raid.onRewardCommitted({ action: 'claimReward', runId: 1, result: reward });
+        assert.equal(host.events.get('loot:dropped').rewardId, attemptId);
+        delete storage.prepareGroundReward;
+        delete storage.readGroundLoot;
+      }
+      for (const socket of reward ? [] : party) {
         const result = await socket.request('chest:open', { attemptId });
         if (result.ok) { reward = result.data; break; }
       }
       assert.ok(reward, 'shared chest at stage ' + stage);
       if (reward.kind === 'ITEM') {
-        const owner = party[reward.recipientId - 1];
-        assert.equal((await owner.request('loot:equip', { inventoryId: reward.inventoryId })).ok, true);
+        assert.equal(reward.status, 'DROPPED');
+        const index = state.players.findIndex(p => p.classId === reward.weapon.classId);
+        const owner = party[index];
+        const wrong = party[(index + 1) % 4];
+        assert.equal((await wrong.request('loot:pickup', { attemptId, rewardId: reward.rewardId })).error.code, 'CLASS_MISMATCH');
+        const results = await Promise.all([owner.request('loot:pickup', { attemptId, rewardId: reward.rewardId }),
+          owner.request('loot:pickup', { attemptId, rewardId: reward.rewardId })]);
+        assert.ok(results.some(result => result.ok), JSON.stringify({ stage, results, players: host.events.get('game:snapshot').players.map(({classId,hp,x,y}) => ({classId,hp,x,y})) }));
+        const claimed = results.find(result => result.ok).data;
+        assert.equal(claimed.recipientId, index + 1);
+        assert.equal((await owner.request('loot:equip', { inventoryId: claimed.inventoryId })).ok, true);
       }
     }
-    const next = await host.request('portal:enter', { attemptId });
-    if (stage < 40) assert.equal(next.ok, true, 'advance from stage ' + stage);
-    else assert.equal(next.error.code, 'STAGE_DRAFT');
+    if (stage < 10) {
+      for (let i = 0; i < (stage <= 4 ? 110 : 48); i++) { step(); await Promise.resolve(); }
+      assert.equal(host.events.get('stage:start').attemptId, attemptId, 'do not advance before the reward delay');
+    }
+    if (stage === 1) await host.disconnect();
+    for (let i = 0; i < 15; i++) { step(); await Promise.resolve(); }
+    if (stage === 1) {
+      const advanced = party[1].events.get('stage:start');
+      assert.equal(advanced.stage, 2, 'server advances while the host is disconnected');
+      party[0] = host = connect(1);
+      assert.equal((await host.request('room:join', { roomId })).ok, true);
+      host.events.set('stage:start', advanced);
+    }
+    assert.notEqual(host.events.get('stage:start').attemptId, attemptId);
+    assert.equal(host.events.has('portal:open'), false);
   }
-  assert.equal(storage.loot.size, 36);
+  assert.equal(storage.loot.size, 9);
+  const practice = host.events.get('game:snapshot');
+  assert.equal(practice.mode, 'PRACTICE');
+  assert.equal(practice.enemies.length, 4);
+  assert.equal(new Set(practice.enemies.map(enemy => enemy.monsterId)).size, 4);
+  assert.ok(practice.enemies.every(enemy => enemy.hp === 400 && !enemy.boss));
+  assert.equal(Object.hasOwn(practice, 'coop'), false);
 });
 
 test('a disconnected player can rejoin a failed stage and retry with a new sequence', async t => {

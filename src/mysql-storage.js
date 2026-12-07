@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createDatabasePool } from './db/pool.js';
 export { mysqlConnectionOptions } from './db/pool.js';
+import { advanceAfterReward, commitStageClear } from './services/progress.js';
 import { openWeapon, pickupWeapon, readReward, rewardView } from './services/weapon-drops.js';
 import { rollWeapon } from './storage.js';
 import { starterSkills } from './skills.js';
@@ -60,6 +61,15 @@ export async function createMysqlStorage(env) {
   } catch (err) {
     await pool.end();
     throw err;
+  }
+
+  async function groundView(db, runId, rewardId) {
+    const reward = await readReward(db, runId, rewardId);
+    const drop = rewardView(reward);
+    const [[item]] = await db.execute(
+      'SELECT i.id AS weaponDefId,i.name,i.rarity,i.asset_key AS assetKey,i.stats,c.code AS classId ' +
+      'FROM items i JOIN classes c ON c.id=i.class_id WHERE i.id=?', [drop.itemId]);
+    return { ...drop, dbAttemptId: reward.attempt_id, weapon: item ? { ...item.stats, ...item } : null };
   }
 
   return {
@@ -176,6 +186,21 @@ export async function createMysqlStorage(env) {
         return result.insertId;
       });
     },
+    async prepareGroundReward(runId, stage, serverResultId) {
+      const [[attempt]] = await pool.execute(
+        "SELECT id FROM stage_attempts WHERE run_id=? AND stage_id=? AND status IN ('ACTIVE','CLEARED') ORDER BY attempt_no DESC LIMIT 1",
+        [runId, stage]);
+      if (!attempt) throw new Error('Ground reward attempt missing');
+      const saved = await commitStageClear({ runId: String(runId), attemptId: attempt.id, serverResultId });
+      return { rewardId: saved.rewards[0].rewardId, attemptId: attempt.id };
+    },
+    readGroundLoot: (runId, rewardId) => groundView(pool, runId, rewardId),
+    async advanceAfterReward(runId, stage) {
+      const [[attempt]] = await pool.execute(
+        'SELECT id FROM stage_attempts WHERE run_id=? AND cleared_stage_id=?', [runId, stage]);
+      if (!attempt) throw new Error('Cleared attempt missing');
+      return advanceAfterReward({ runId: String(runId), attemptId: attempt.id, allowDraft: env.DB_ALLOW_DRAFT === 'true' });
+    },
     async openGroundLoot({ runId, stage, userId, distancePx }) {
       return transaction(async db => {
         const [[run]] = await db.execute('SELECT id, version, status FROM runs WHERE id=? FOR UPDATE', [runId]);
@@ -185,13 +210,10 @@ export async function createMysqlStorage(env) {
         await db.execute("INSERT INTO rewards (run_id,attempt_id,kind) VALUES (?,?,'ITEM') ON DUPLICATE KEY UPDATE id=id", [runId, attempt]);
         const [[entry]] = await db.execute('SELECT id FROM rewards WHERE attempt_id=?', [attempt]);
         const reward = await readReward(db, runId, entry.id);
-        const old = rewardView(reward);
-        const drop = old.status === 'PENDING'
-          ? await openWeapon(db, { ...run, status: 'REWARD' }, actor, reward, { attemptId: attempt, distancePx })
-          : old;
-        const [[item]] = await db.execute(`SELECT i.id AS weaponDefId,i.name,i.rarity,i.asset_key AS assetKey,i.stats,c.code AS classId
-          FROM items i JOIN classes c ON c.id=i.class_id WHERE i.id=?`, [drop.itemId]);
-        return { ...drop, dbAttemptId: attempt, weapon: item ? { ...item.stats, ...item } : null };
+        if (rewardView(reward).status === 'PENDING') {
+          await openWeapon(db, { ...run, status: 'REWARD' }, actor, reward, { attemptId: attempt, distancePx });
+        }
+        return groundView(db, runId, entry.id);
       });
     },
     async pickupGroundLoot({ runId, userId, rewardId, dbAttemptId, distancePx }) {

@@ -201,7 +201,7 @@ CREATE TABLE `player_skills` (
   `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
   `run_player_id` BIGINT UNSIGNED NOT NULL,
   `skill_id` SMALLINT UNSIGNED NOT NULL,
-  `slot` ENUM('Q','W','E','R') NULL DEFAULT NULL,
+  `slot` ENUM('Q','E','C','R') NULL DEFAULT NULL,
   `skill_level` SMALLINT UNSIGNED NOT NULL DEFAULT 1,
   `is_evolved` BOOLEAN NOT NULL DEFAULT 0,
   FOREIGN KEY (run_player_id) REFERENCES run_players (id),

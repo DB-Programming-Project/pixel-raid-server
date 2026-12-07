@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { beginBoss, castBossSkill, damageBoss, tick } from '../src/combat.js';
+import { beginBoss, beginPractice, castBossSkill, damageBoss, damageEnemy, tick } from '../src/combat.js';
 import { classes } from '../src/skills.js';
 import { queueUnitySkill, skillTimings } from '../src/unity-skills.js';
 
@@ -323,4 +323,25 @@ test('Unity skill timings cover baked base and evolution IDs and use the selecte
   assert.equal(room.boss.hp, 500);
   advance(0.15);
   assert.ok(room.boss.hp < 500);
+});
+
+
+test('practice waves contain four distinct enemies and refill without recording rewards or clears', () => {
+  const { room, player, emit, events } = encounter();
+  room.mode = 'PRACTICE';
+  room.unityCombat = true;
+  beginPractice(room, () => 0.5);
+  const first = [room.boss, ...room.adds];
+  assert.equal(new Set(first.map(enemy => enemy.monsterId)).size, 4);
+  assert.ok(first.every(enemy => enemy.hp === 400 && enemy.damageScale === 0.4));
+  const attack = { damage: 1000, range: Infinity };
+  for (const enemy of first) damageEnemy(room, enemy, player, null, attack, emit, () => 0.5);
+  assert.equal(room.phase, 'practice-rest');
+  assert.equal(room.stages.length, 0);
+  assert.equal(events.some(event => event.type === 'chest:spawn' || event.type === 'boss:dead'), false);
+  const step = () => tick(room, 0.05, emit, () => 0.25);
+  for (let i = 0; i < 29; i++) step();
+  assert.deepEqual([room.boss, ...room.adds].map(e => e.id), first.map(e => e.id));
+  step();
+  assert.ok([room.boss, ...room.adds].every(enemy => enemy.hp === 400 && !first.some(old => old.id === enemy.id)));
 });

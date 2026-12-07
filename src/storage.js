@@ -42,6 +42,7 @@ export function createMemoryStorage() {
   let nextRun = 1;
   const runs = new Map();
   const loot = new Map();
+  const groundDrops = new Map();
   return {
     runs, loot,
     async createRoom() {},
@@ -51,12 +52,32 @@ export function createMemoryStorage() {
       runs.set(runId, { roomId, players });
       return runId;
     },
+    async advanceAfterReward(_runId, stage) {
+      return stage === 10 ? { mode: 'PRACTICE', stageId: 10 } : { mode: 'CAMPAIGN', stageId: stage + 1 };
+    },
     async finishRun(result) {
       runs.set(result.runId, { ...runs.get(result.runId), ...result });
     },
     async saveLoot(reward) {
       if (!loot.has(reward.attemptId)) loot.set(reward.attemptId, reward);
       return loot.get(reward.attemptId);
+    },
+    async openGroundLoot({ attemptId, classes, userId, random }) {
+      if (groundDrops.has(attemptId)) return groundDrops.get(attemptId);
+      const classId = classes[Math.floor(random() * classes.length)];
+      const weapon = classId ? rollWeapon(classId, random) : null;
+      const drop = { rewardId: attemptId, kind: 'ITEM', status: weapon ? 'DROPPED' : 'SKIPPED',
+        weapon, itemId: weapon?.weaponDefId, openedBy: userId };
+      groundDrops.set(attemptId, drop);
+      return drop;
+    },
+    async pickupGroundLoot({ userId, rewardId }) {
+      if (loot.has(rewardId)) return loot.get(rewardId);
+      const drop = groundDrops.get(rewardId);
+      if (!drop || drop.status !== 'DROPPED') throw new Error('Ground weapon is unavailable');
+      const claimed = { ...drop, status: 'CLAIMED', recipientId: userId, inventoryId: rewardId };
+      loot.set(rewardId, claimed);
+      return claimed;
     },
     rollWeapon,
   };

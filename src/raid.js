@@ -1,9 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { enemyAction } from './skeletons.js';
 import { queueUnitySkill, unitySkill } from './unity-skills.js';
-import { beginBoss, castBossSkill, center, clampPosition, distance, heroStats, isBossStage, lastPlayableStage, mapSize, queueBasicAttack, resetStage, tick } from './combat.js';
+import { beginBoss, castBossSkill, center, clampPosition, distance, heroStats, isBossStage, mapSize, queueBasicAttack, beginPractice, resetStage, tick } from './combat.js';
 import { augmentOptions, classes, starterSkills } from './skills.js';
-import { activateBarrier, coopState, inputCombo, startCombo, updateCoop } from './coop.js';
 
 const error = (code, message) => ({ ok: false, error: { code, message } });
 const waiting = p => ({ userId: p.userId, nickname: p.nickname, classId: p.classId, ready: p.ready, weapon: p.weapon });
@@ -17,7 +16,6 @@ export function createRaid(io, storage, { random = Math.random, reconnectMs = 30
   const membership = new Map();
   const emit = (room, event, payload) => io.to(room.id).emit(event, payload);
   const maxMembers = 4;
-  const enableUltimate = !storage.openGroundLoot;
   const hasReservedHost = room => !room.members.has(room.host);
   const occupiedSeats = room => room.members.size + Number(hasReservedHost(room));
   const allReady = room => room.members.size === maxMembers &&
@@ -28,7 +26,7 @@ export function createRaid(io, storage, { random = Math.random, reconnectMs = 30
   const active = room => [...room.members.values()].filter(p => !p.left && p.hp > 0);
 
   function prepareAugments(room) {
-    if (room.phase !== 'cleared' || !isBossStage(room.stage) || room.reward) return;
+    if (room.mode === 'PRACTICE' || room.phase !== 'cleared' || !isBossStage(room.stage) || room.reward) return;
     room.reward = { kind: 'AUGMENT' };
     for (const member of room.members.values()) {
       member.level++;
@@ -36,8 +34,32 @@ export function createRaid(io, storage, { random = Math.random, reconnectMs = 30
       member.maxMp *= 1.1;
       member.hp = member.maxHp;
       member.mp = member.maxMp;
-      member.cards = augmentOptions(member, enableUltimate);
+      member.cards = augmentOptions(member, false);
     }
+  }
+
+  function applyGroundDrop(room, drop) {
+    if (room.groundDrop) return;
+    room.groundDrop = { ...drop, ...room.chest, attemptId: room.attemptId };
+    if (drop.status === 'SKIPPED') {
+      room.reward = room.groundDrop;
+    } else if (drop.status === 'DROPPED') emit(room, 'loot:dropped', room.groundDrop);
+  }
+
+  function prepareGroundReward(room) {
+    if (!storage.prepareGroundReward || room.phase !== 'loot' || room.stage < 5 || room.stage >= 10 ||
+      room.groundReward || room.pendingReward || Date.now() < (room.groundSaveAt ?? 0)) return;
+    room.pendingReward = true;
+    storage.prepareGroundReward(room.runId, room.stage, room.attemptId).then(value => {
+      room.groundReward = value;
+    }).catch(err => {
+      room.groundSaveAt = Date.now() + 1000;
+      console.error('prepareGroundReward failed', err.code || err.name);
+    }).finally(() => { room.pendingReward = false; });
+  }
+
+  function rewardRoom(runId) {
+    return [...rooms.values()].find(room => String(room.runId ?? '') === String(runId));
   }
 
   function transition(room) {
@@ -62,13 +84,35 @@ export function createRaid(io, storage, { random = Math.random, reconnectMs = 30
       }
     }
     if ([...room.members.values()].some(p => p.cards)) return;
-    room.phase = 'portal';
-    emit(room, 'portal:open', { ...center, nextStage: room.stage + 1 });
+    if (room.pendingReward || room.advanceBlocked) return;
+    const delay = room.reward.kind === 'CLASS' ? 5600
+      : room.reward.kind === 'ITEM' && room.reward.status !== 'SKIPPED' ? 2500 : 0;
+    room.advanceAt ??= Date.now() + delay;
+    if (Date.now() < room.advanceAt) return;
+    room.pendingReward = true;
+    Promise.resolve().then(() => storage.advanceAfterReward?.(room.runId, room.stage)
+      ?? { stageId: room.stage === 10 ? 10 : room.stage + 1, mode: room.stage === 10 ? 'PRACTICE' : 'CAMPAIGN' })
+      .then(next => {
+        room.stage = next.stageId;
+        room.mode = next.mode ?? 'CAMPAIGN';
+        startStage(room, next.attemptNo ?? 1);
+      }).catch(err => {
+        if (err.code === 'STAGE_NOT_ACTIVE' || err.code === 'STALE_STAGE') {
+          room.advanceBlocked = true;
+          emit(room, 'error', { code: err.code, message: err.message });
+        } else {
+          room.advanceAt = Date.now() + (err.retryAfterMs ?? 250);
+          if (err.code !== 'ADVANCE_DELAY') console.error('advanceAfterReward failed', err.code || err.name);
+        }
+      }).finally(() => { room.pendingReward = false; });
   }
 
   function startStage(room, attemptNo = 1) {
     room.attemptNo = attemptNo;
     room.groundDrop = null;
+    room.groundReward = null;
+    room.advanceAt = null;
+    room.advanceBlocked = false;
     room.failedAttemptSaved = false;
     room.failSaveRetryAt = 0;
     resetStage(room);
@@ -80,11 +124,13 @@ export function createRaid(io, storage, { random = Math.random, reconnectMs = 30
       member.augmentChoice = null;
     }
     room.attemptId = randomUUID();
-    emit(room, 'stage:start', { ...beginBoss(room), attemptId: room.attemptId });
+    const started = room.mode === 'PRACTICE' ? beginPractice(room, random) : beginBoss(room, random);
+    emit(room, 'stage:start', { ...started, mode: room.mode ?? 'CAMPAIGN', attemptId: room.attemptId });
   }
 
   async function finish(room, result) {
     if (room.phase === 'ending' || room.status === 'closed') return;
+    if (room.mode === 'PRACTICE') return closeRoom(room);
     room.phase = 'ending';
     room.result = result;
     try {
@@ -142,7 +188,7 @@ export function createRaid(io, storage, { random = Math.random, reconnectMs = 30
       id: enemy.id, monsterId: enemy.monsterId ?? room.stage, name: enemy.name,
       x: enemy.x, y: enemy.y, hp: Math.ceil(enemy.hp), maxHp: enemy.maxHp,
       dir: enemy.direction ?? 'down', direction: enemy.direction ?? 'down',
-      phase: enemy.state, alive: enemy.hp > 0, mini: Boolean(enemy.mini), boss: enemy === boss,
+      phase: enemy.state, alive: enemy.hp > 0, mini: Boolean(enemy.mini), boss: room.mode !== 'PRACTICE' && enemy === boss,
       stunned: enemy.elapsed < (enemy.stunUntil ?? 0),
       act: enemyAction(enemy), tele: enemy.telegraph ?? null,
     })) : [];
@@ -153,15 +199,15 @@ export function createRaid(io, storage, { random = Math.random, reconnectMs = 30
         players: players.map(p => ({
           id: p.userId, classId: p.classId, x: Math.round(p.x), y: Math.round(p.y), face: p.face,
           hp: Math.round(p.hp), maxHp: p.maxHp, lv: p.level,
-          anim: p.hp === 0 ? 'dead' : (p.target || p.direction) ? 'walk' : 'idle',
+          anim: p.hp === 0 ? 'dead' : p.attackMotion > 0 ? 'attack' : (p.target || p.direction) ? 'walk' : 'idle',
           buffs: p.buffs, ...(p === recipient ? { lastInputSeq: p.seq, skills: p.skills, cards: room.augmentsAnnounced ? p.cards ?? null : null, weapon: p.weapon, inventory: p.inventory, mp: p.mp === null ? null : Math.round(p.mp), maxMp: p.maxMp,
             cd: Object.fromEntries(p.skills.filter(skill => skill.slot).map(skill => [skill.slot, p.cd[skill.skillId] ?? 0])) } : {}),
         })),
         boss: boss && { x: Math.round(boss.x), y: Math.round(boss.y), hp: boss.hp, maxHp: boss.maxHp,
           monsterId: room.stage, isBoss: isBossStage(room.stage), dir: boss.dir, state: boss.state, anim: boss.anim, stun: Math.max(0, (boss.stunUntil ?? 0) - boss.elapsed), slow: Math.max(0, (boss.slowUntil ?? 0) - boss.elapsed), dots: [] },
         enemies,
+        mode: room.mode ?? 'CAMPAIGN',
         groundDrop: room.reward ? null : room.groundDrop,
-        coop: coopState(room),
         objects: [],
       });
     }
@@ -193,8 +239,13 @@ export function createRaid(io, storage, { random = Math.random, reconnectMs = 30
       }
       if (room.status === 'closed' || room.phase === 'ending') continue;
       tick(room, 0.05, (event, payload) => emit(room, event, payload), random);
-      updateCoop(room, (event, payload) => emit(room, event, payload));
+      if (room.mode === 'PRACTICE') {
+        if (room.phase === 'combat' && !active(room).length) startStage(room);
+        snapshot(room);
+        continue;
+      }
       prepareAugments(room);
+      prepareGroundReward(room);
       transition(room);
       if (room.phase === 'combat' && !active(room).length) {
         room.phase = 'failed';
@@ -271,7 +322,6 @@ export function createRaid(io, storage, { random = Math.random, reconnectMs = 30
           if (room.reward) socket.emit('loot:result', room.reward);
           else if (room.groundDrop) socket.emit('loot:dropped', room.groundDrop);
         }
-        if (room.phase === 'portal') socket.emit('portal:open', { ...center, nextStage: room.stage + 1 });
         return { ok: true, data: { attemptId: room.attemptId, nextSeq: p.seq + 1 } };
       }
       return ok;
@@ -382,7 +432,7 @@ export function createRaid(io, storage, { random = Math.random, reconnectMs = 30
     }, true);
     action('input:cast', (room, p, { slot, aimX, aimY }) => {
       if (!p.hp || room.phase !== 'combat' || !p.classId) return invalid();
-      if (!['Q', 'E', 'C', 'R'].includes(slot) || !point(aimX, aimY)) {
+      if (!['Q', 'E', 'C'].includes(slot) || !point(aimX, aimY)) {
         return error('BAD_REQUEST', '스킬 슬롯과 조준 좌표를 확인하세요.');
       }
       const owned = p.skills.find(skill => skill.slot === slot);
@@ -394,7 +444,6 @@ export function createRaid(io, storage, { random = Math.random, reconnectMs = 30
       if (p.cd[spec.id] > 0) return error('COOLDOWN', '재사용 대기 중입니다.');
       if (p.mp < mana) return error('NO_MANA', '마나가 부족합니다.');
       const send = (event, data) => emit(room, event, data);
-      if (spec.barrier && !activateBarrier(room, p, send)) return invalid();
       p.cd[spec.id] = Math.max(0.1, (def?.cd ?? spec.cooldown) * (1 - (p.weapon?.cdr ?? 0) / 100));
       p.mp -= mana;
       const flip = aimX < p.x;
@@ -402,20 +451,12 @@ export function createRaid(io, storage, { random = Math.random, reconnectMs = 30
       const target = { x: p.x + (flip ? -1 : 1) * 172 * Math.cos(aim), y: p.y + 172 * Math.sin(aim) };
       emit(room, 'fx:cast', { userId, skillId: spec.id, skillDefId: spec.id, slot, skillLevel: owned.skillLevel,
         isEvolved: owned.isEvolved, evolved: owned.isEvolved, aim, flip, x: p.x, y: p.y, aimX: target.x, aimY: target.y });
-      if (!spec.barrier && !queueUnitySkill(room, p, target, spec, owned, send)) {
+      if (!queueUnitySkill(room, p, target, spec, owned, send)) {
         castBossSkill(room, p, target, spec, owned.skillLevel, send, random);
       }
       prepareAugments(room);
     }, true);
 
-    action('combo_start', (room, p) => {
-      if (!p.hp || !startCombo(room, randomUUID(), (event, data) => emit(room, event, data))) return invalid();
-    }, true);
-    action('combo_input', (room, p, data) => {
-      const code = inputCombo(room, p, data, (event, payload) => emit(room, event, payload));
-      if (code) return error(code, '협동 필살기 상태와 입력 순서를 확인하세요.');
-      prepareAugments(room);
-    }, true);
     action('card:pick', async (room, p, { attemptId, index, slot }) => {
       if (attemptId !== room.attemptId) return invalid();
       if (p.augmentChoice) {
@@ -468,7 +509,7 @@ export function createRaid(io, storage, { random = Math.random, reconnectMs = 30
       const skill = skills.find(owned => owned.skillId === skillId);
       if (!skill) return error('SKILL_NOT_FOUND', '보유한 스킬을 선택하세요.');
       const spec = classes[p.classId].find(candidate => candidate.id === skillId);
-      const slots = spec.ultimate ? ['R'] : ['Q', 'E', 'C'];
+      const slots = spec.ultimate ? [] : ['Q', 'E', 'C'];
       if (slot !== null && !slots.includes(slot)) return error('SLOT_INVALID', '스킬에 맞는 슬롯을 선택하세요.');
       if (skill.slot === slot) return { ok: true, data: { skillId, slot } };
 
@@ -496,12 +537,11 @@ export function createRaid(io, storage, { random = Math.random, reconnectMs = 30
         if (distancePx > 60) return tooFar();
         room.pendingReward = true;
         try {
-          const drop = await storage.openGroundLoot({ runId: room.runId, stage: room.stage, userId, distancePx });
-          room.groundDrop = { ...drop, ...room.chest, attemptId };
-          if (drop.status === 'SKIPPED') {
-            room.reward = room.groundDrop;
-            transition(room);
-          } else emit(room, 'loot:dropped', room.groundDrop);
+          const classes = [...new Set([...room.members.values()].filter(member => !member.left && member.classId)
+            .map(member => member.classId))];
+          const drop = await storage.openGroundLoot({ runId: room.runId, stage: room.stage, userId,
+            attemptId, distancePx, classes, random });
+          applyGroundDrop(room, drop);
           return { ok: true, data: room.groundDrop };
         } finally { room.pendingReward = false; }
       }
@@ -529,7 +569,7 @@ export function createRaid(io, storage, { random = Math.random, reconnectMs = 30
         const recipient = room.members.get(reward.recipientId);
         if (reward.kind === 'CLASS') {
           recipient.classId = reward.classId;
-          recipient.skills = starterSkills(recipient.classId, enableUltimate);
+          recipient.skills = starterSkills(recipient.classId, false);
           const stats = heroStats[recipient.classId];
           Object.assign(recipient, { maxHp: stats.hp, hp: stats.hp, maxMp: stats.mp, mp: stats.mp, speed: stats.speed });
         } else {
@@ -554,7 +594,7 @@ export function createRaid(io, storage, { random = Math.random, reconnectMs = 30
       room.pendingReward = true;
       try {
         const claimed = await storage.pickupGroundLoot({ runId: room.runId, userId, rewardId: drop.rewardId, dbAttemptId: drop.dbAttemptId, distancePx });
-        room.reward = { ...drop, ...claimed, recipientId: userId, openedBy: userId, inventoryId: String(claimed.inventoryId) };
+        room.reward = { ...drop, ...claimed, recipientId: userId, openedBy: drop.openedBy ?? userId, inventoryId: String(claimed.inventoryId) };
         p.inventory.push({ ...drop.weapon, inventoryId: room.reward.inventoryId });
         emit(room, 'loot:result', room.reward);
         transition(room);
@@ -575,24 +615,6 @@ export function createRaid(io, storage, { random = Math.random, reconnectMs = 30
       p.weapon = weapon;
       p.maxHp = (heroStats[p.classId].hp + (weapon.hp ?? 0)) * 1.12 ** (p.level - 1);
       p.hp = Math.min(p.hp, p.maxHp);
-      return ok;
-    });
-    action('portal:enter', async (room, p, { attemptId }) => {
-      if (room.pendingReward || room.phase !== 'portal' || room.host !== p.userId || attemptId !== room.attemptId ||
-          [...room.members.values()].some(member => member.augmentPending)) return invalid();
-      if (room.stage >= lastPlayableStage) return error('STAGE_DRAFT', '다음 스테이지는 준비 중입니다.');
-      const nextStage = room.stage + 1;
-      room.pendingReward = true;
-      try {
-        if (storage.isStageAvailable && !(await storage.isStageAvailable(nextStage))) {
-          return error('STAGE_DRAFT', '다음 스테이지는 준비 중입니다.');
-        }
-        await storage.advanceRun?.(room.runId, nextStage);
-      } finally {
-        room.pendingReward = false;
-      }
-      room.stage = nextStage;
-      startStage(room);
       return ok;
     });
     action('chat', (room, p, { message }) => {
@@ -621,6 +643,23 @@ export function createRaid(io, storage, { random = Math.random, reconnectMs = 30
   });
 
   return {
+    getRewardInteraction({ runId, actorId, rewardId, attemptId }) {
+      const room = rewardRoom(runId);
+      const player = room?.members.get(Number(actorId));
+      if (!player?.socketId || player.hp <= 0 || room.phase !== 'loot' || !room.chest ||
+        String(room.groundReward?.rewardId) !== String(rewardId) ||
+        String(room.groundReward?.attemptId) !== String(attemptId)) return null;
+      return { attemptId, distancePx: distance(player, room.chest) };
+    },
+    async onRewardCommitted({ action, runId, result }) {
+      const room = rewardRoom(runId);
+      if (action !== 'claimReward' || !room || room.phase !== 'loot' || result.kind !== 'ITEM' ||
+        !['DROPPED', 'SKIPPED'].includes(result.status) ||
+        String(room.groundReward?.rewardId) !== String(result.rewardId)) return;
+      const attempt = room.attemptId;
+      const drop = await storage.readGroundLoot(runId, result.rewardId);
+      if (room.attemptId === attempt) applyGroundDrop(room, drop);
+    },
     stop: () => clearInterval(timer),
     list: () => [...rooms.values()].filter(r => r.status === 'waiting' && occupiedSeats(r) < maxMembers).map(r => ({
       roomId: r.id, title: r.title, hostNickname: r.members.get(r.host)?.nickname ?? r.hostNickname,
