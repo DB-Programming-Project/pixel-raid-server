@@ -102,7 +102,7 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
     ? await (await import('./mysql-storage.js')).createMysqlStorage(process.env)
     : undefined;
   const server = createGameServer({ secret: process.env.JWT_SECRET, origins, storage, api: storageMode === 'mysql' ? {} : undefined });
-  server.http.listen(Number(process.env.PORT ?? 3000), () => {
+  server.http.listen(Number(process.env.PORT ?? 3000), process.env.BIND_HOST || undefined, () => {
     console.log('Raid server listening on', server.http.address().port);
   });
   for (const signal of ['SIGINT', 'SIGTERM']) {
