@@ -1,6 +1,5 @@
 import { initSkeleton, stepSkeleton } from './skeletons.js';
 
-const spawn = [[590, 560], [690, 560], [550, 540], [730, 540]];
 export const mapSize = { width: 1280, height: 720 };
 export const center = { x: 640, y: 420 };
 export const clampPosition = (x, y) => ({
@@ -45,7 +44,8 @@ export function resetStage(room) {
   room.phaseTime = 0;
   [...room.members.values()].forEach((p, i) => {
     if (p.left) return;
-    [p.x, p.y] = spawn[i];
+    p.x = 250;
+    p.y = 260 + 80 * i;
     p.target = null;
     p.direction = null;
     p.hp = p.maxHp;
@@ -66,7 +66,7 @@ export function beginBoss(room) {
   const tier = tiers[Math.floor((room.stage - 1) / 10)];
   const stageNo = (room.stage - 1) % 10 + 1;
   const maxHp = isBossStage(room.stage) ? tier.bossHp : tier.hp + 60 * (stageNo - 1);
-  room.boss = { x: 640, y: 330, dir: 0, hp: maxHp, maxHp, state: 'spawn',
+  room.boss = { x: 920, y: 410, dir: 0, hp: maxHp, maxHp, state: 'idle',
     anim: 'idle', elapsed: 0, nextAttack: 4, pattern: null };
   room.boss.id = 'boss';
   room.adds = [];
@@ -75,7 +75,7 @@ export function beginBoss(room) {
   room.phase = 'combat';
   room.skillHits = [];
   room.projectiles = [];
-  return { stage: room.stage, bossMaxHp: maxHp, spawnIn: 2.6 };
+  return { stage: room.stage, bossMaxHp: maxHp, spawnIn: 0 };
 }
 
 export function beginPractice(room, random) {
@@ -110,8 +110,7 @@ export function hasComboParty(room) {
 }
 
 export function startCombo(room, player, comboId, emit) {
-  if (!player.hp || room.phase !== 'combat' || room.combo ||
-      (room.mode !== 'PRACTICE' && room.boss.elapsed < 3.5)) return 'INVALID_STATE';
+  if (!player.hp || room.phase !== 'combat' || room.combo) return 'INVALID_STATE';
   if (!hasComboParty(room)) return 'INVALID_STATE';
   const tank = [...room.members.values()].find(member => member.classId === 'tank' && member.hp > 0 && member.socketId);
   if (!tank) return 'INVALID_STATE';
@@ -196,7 +195,7 @@ export function tick(room, dt, emit, random = Math.random) {
     for (const key of Object.keys(p.buffs)) p.buffs[key] = Math.max(0, p.buffs[key] - dt);
     p.attackCd = Math.max(0, p.attackCd - dt);
     p.attackMotion = Math.max(0, (p.attackMotion ?? 0) - dt);
-    if (p.mp !== null) p.mp = Math.min(p.maxMp ?? 100, p.mp + 5 * dt);
+    if (p.mp !== null) p.mp = Math.min(p.maxMp ?? 100, p.mp + (p.classId === 'mage' ? 5 : 3) * dt);
     const cast = p.castMotion;
     if (cast && room.phase === 'combat' && p.hp > 0) {
       const elapsed = room.boss.elapsed - cast.at;
@@ -232,7 +231,7 @@ export function tick(room, dt, emit, random = Math.random) {
     if (!isBossStage(room.stage)) {
       for (const player of room.members.values()) {
         if (player.left || player.hp > 0) continue;
-        player.hp = Math.max(1, Math.ceil(player.maxHp * 0.4));
+        player.hp = Math.max(1, Math.ceil(player.maxHp * 0.5));
         emit('player:revived', { userId: player.userId, hp: player.hp });
       }
       room.chest = { ...center };
@@ -258,7 +257,7 @@ export function tick(room, dt, emit, random = Math.random) {
     if (room.phase !== 'combat') return;
   }
   advanceProjectiles(room, dt, emit, random);
-  if (room.phase !== 'combat' || (room.mode !== 'PRACTICE' && boss.elapsed < 2.6)) return;
+  if (room.phase !== 'combat') return;
   const targets = [...room.members.values()].filter(p => !p.left && p.hp > 0);
   if (room.unityCombat && room.stage <= 10) {
     const hurt = (player, amount, source) => hurtPlayer(room, player, amount, source, emit);
@@ -503,12 +502,16 @@ export function damageBoss(room, player, aim, spec, emit, random = Math.random) 
 }
 
 export function damageEnemy(room, boss, player, aim, spec, emit, random = Math.random) {
-  if (room.phase !== 'combat' || boss.hp <= 0 || (room.mode !== 'PRACTICE' && room.boss.elapsed < 3.5) || distance(player, boss) > spec.range ||
+  if (room.phase !== 'combat' || boss.hp <= 0 || distance(player, boss) > spec.range ||
       (aim && distance(boss, aim) > 110)) return false;
   const crit = random() < (player.weapon?.crit ?? 0) / 100;
-  const damage = Math.min(boss.hp, Math.round(spec.damage * (1 - (boss.damageReduction ?? 0)) * (spec.raw || spec.basic ? 1 : 1 + (player.weapon?.atk ?? 0) / 100) *
-    (player.buffs.zerk > 0 ? 1.8 : 1) * (crit ? 1.8 : 1)));
+  const weaponMultiplier = spec.raw || spec.basic ? 1 : 1 + (player.weapon?.atk ?? 0) / 100;
+  const powerMultiplier = spec.basic && player.buffs.power > 0 ? player.power : 1;
+  const amount = spec.damage * (1 - (boss.damageReduction ?? 0)) * weaponMultiplier * powerMultiplier *
+    (player.buffs.zerk > 0 ? 1.8 : 1) * (crit ? 1.8 : 1);
+  const damage = Math.min(boss.hp, spec.periodic ? amount : Math.round(amount));
   boss.hp -= damage;
+
   player.totalDamage += damage;
   if (!spec.noComboCharge && damage > 0 && room.members?.get(player.userId) === player && hasComboParty(room)) {
     room.comboGauge = Math.min(100, (room.comboGauge ?? 0) + damage * 0.045);

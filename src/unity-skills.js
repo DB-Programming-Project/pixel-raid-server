@@ -18,9 +18,11 @@ function lineTargets(origin, enemies, angle, shape) {
 }
 
 function dot(room, player, enemy, dps, duration) {
-  for (let tick = 1; tick <= duration; tick++) {
-    room.skillHits.push({ player, at: room.boss.elapsed + tick, locked: true, dotEnemy: enemy, dotDamage: dps,
-      apply: (send, random) => damageEnemy(room, enemy, player, null, { damage: dps, range: Infinity, raw: true }, send, random) });
+  const damage = dps / 2;
+  for (let elapsed = 0.5; elapsed <= duration; elapsed += 0.5) {
+    room.skillHits.push({ player, at: room.boss.elapsed + elapsed, locked: true, dotEnemy: enemy, dotDamage: damage,
+      apply: (send, random) => damageEnemy(room, enemy, player, null,
+        { damage, range: Infinity, raw: true, periodic: true }, send, random) });
   }
 }
 
@@ -134,6 +136,7 @@ function apply(room, player, cast, hit, index, emit, random) {
       for (const enemy of around(enemies, hit.r)) {
         enemy.targetId = player.userId;
         enemy.lockUntil = enemy.elapsed + hit.t;
+        enemy.lockDir = undefined;
         if (hit.pull) pull(enemy, origin, hit.pull, 50);
       }
       player.reduction = hit.dr;
@@ -152,6 +155,10 @@ function apply(room, player, cast, hit, index, emit, random) {
 export function queueUnitySkill(room, player, point, spec, owned, emit) {
   const def = unitySkill(spec.id, owned.isEvolved);
   if (!def) return false;
+  if (def.castPower) {
+    player.power = def.castPower.multiplier;
+    player.buffs.power = def.castPower.duration;
+  }
   const at = room.boss.elapsed;
   const angle = Math.atan2(point.y - player.y, point.x - player.x);
   const cast = { point, angle, chain: [] };

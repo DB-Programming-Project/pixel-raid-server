@@ -35,7 +35,7 @@ function claimReward(args) {
 function equip(args) {
   const inventoryId = id(args.inventoryId);
   return runCommand(args, 'equip', [inventoryId], async (db, run, actor) => {
-    state(run.status === 'REWARD');
+    state(['COMBAT', 'REWARD'].includes(run.status));
     const item = await one(db, `SELECT i.owner_id, i.is_equipped, m.class_id FROM inventory i
       JOIN items m ON m.id=i.item_id WHERE i.run_id=? AND i.id=?`, [run.id, inventoryId]);
     ensure(item, 404, 'INVENTORY_NOT_FOUND', '장비를 찾을 수 없습니다.');

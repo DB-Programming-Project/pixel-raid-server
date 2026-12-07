@@ -171,7 +171,7 @@ DB의 BIGINT 식별자와 `version`은 JSON 문자열입니다. 직업·아이�
 - 맵은 1280×720px이며 Y가 아래로 증가합니다. Unity 어댑터는 이 좌표를 타일과 Y-위 좌표로 변환합니다. `input:move`의 WASD 필드는 `dx`, `dy`이며 기존 HTML은 `x`, `y` 클릭 입력을 사용합니다.
 - `game:snapshot.enemies`에는 해골 본체 및 부하의 ID와 `act`, `tele`이 있습니다. `monster:action`은 `enemyId`, `act`, 최초 전조를 보냅니다. 후속 전조는 스냅샷을 따릅니다. 주 몬스터를 잡으면 남은 부하도 종료되고 같은 스테이지의 보상은 한 번만 생성됩니다.
 - 일반 스킬 32종의 기본·진화 판정과 해골 10종의 전투 데이터는 Unity 브랜치 `c2373a0`의 `SkillData.cs`, `MonsterData.cs`에서 추출한 `src/unity-rules.json`을 사용합니다. R은 예약 슬롯으로 유지하며 탱커 방벽과 협동 필살기를 전송하지 않습니다.
-- MySQL 모드에서는 A의 `/api/v1`과 B의 `/api/rooms` 및 Socket.IO가 같은 DB와 JWT 비밀값을 사용합니다. 신규 DB에 `db/schema.sql`, 기존 구형 슬롯 DB에 `db/migrate-unity-slots.sql` 적용 후, A 서버의 `sql/001-*.sql`부터 `sql/008-*.sql`까지 아직 적용하지 않은 파일을 번호순으로 실행합니다. `sql/008-unity-stage-combat.sql`은 몬스터 데이터를 저장하며 발행 상태를 변경하지 않습니다.
+- MySQL 모드에서는 A의 `/api/v1`과 B의 `/api/rooms` 및 Socket.IO가 같은 DB와 JWT 비밀값을 사용합니다. 신규 DB에 `db/schema.sql`, 기존 구형 슬롯 DB에 `db/migrate-unity-slots.sql` 적용 후, 서버의 `sql/001-*.sql`부터 `sql/009-*.sql`까지 아직 적용하지 않은 파일을 번호순으로 실행합니다. `sql/008-unity-stage-combat.sql`을 적용한 뒤 `sql/009-publish-tier-one.sql`로 1-1~1-10만 ACTIVE로 발행합니다.
 - MySQL 및 메모리 무기 보상은 `loot:dropped` 후 `loot:pickup { attemptId, rewardId }`로 습득합니다. 개봉은 60px, 습득은 50px 이내이며 무기 직업이 일치해야 합니다.
 - A REST의 토큰은 `iss=pixel-raid`, `aud=pixel-raid-client`, 만료 및 고유 세션을 확인합니다. 개발 편의용 기존 JWT는 기존 흐름을 사용합니다.
 

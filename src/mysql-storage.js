@@ -4,7 +4,6 @@ export { mysqlConnectionOptions } from './db/pool.js';
 import { advanceAfterReward, commitStageClear } from './services/progress.js';
 import { openWeapon, pickupWeapon, readReward, rewardView } from './services/weapon-drops.js';
 import { rollWeapon } from './storage.js';
-import { starterSkills } from './skills.js';
 
 export async function createMysqlStorage(env) {
   const pool = await createDatabasePool(env);
@@ -108,6 +107,7 @@ export async function createMysqlStorage(env) {
           const [[participant]] = await db.execute('SELECT id FROM run_players WHERE run_id = ? AND user_id = ?',
             [runId, player.userId]);
           await db.execute('UPDATE run_players SET level = ? WHERE id = ?', [player.level, participant.id]);
+          if (!player.cards?.length) continue;
           await db.execute(
             `INSERT INTO augment_offers (run_id, attempt_id, run_player_id) VALUES (?, ?, ?)
              ON DUPLICATE KEY UPDATE id = id`, [runId, attempt, participant.id]);
@@ -264,10 +264,6 @@ export async function createMysqlStorage(env) {
           const [updated] = await db.execute('UPDATE run_players SET class_id = ? WHERE id = ? AND class_id IS NULL',
             [classId, recipient.id]);
           if (updated.affectedRows !== 1) throw new Error('Player already has a class');
-          for (const skill of starterSkills(reward.classId, false)) {
-            await db.execute('INSERT INTO player_skills (run_player_id, skill_id, slot) VALUES (?, ?, ?)',
-              [recipient.id, skill.skillId, skill.slot]);
-          }
         } else {
           const [item] = await db.execute(
             'INSERT INTO inventory (run_id, owner_id, item_id, source_reward_id) VALUES (?, ?, ?, ?)',

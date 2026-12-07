@@ -86,37 +86,33 @@ export const classes = {
   ],
 };
 
-export function starterSkills(classId, enableUltimate = true) {
-  const specs = classes[classId];
-  const skills = [{ skillId: specs[0].id, slot: 'Q', skillLevel: 1, isEvolved: false }];
-  if (enableUltimate && classId === 'tank') skills.push({ skillId: 309, slot: 'R', skillLevel: 1, isEvolved: false });
-  return skills;
+export function drawAugmentCards(candidates, random = Math.random) {
+  const pool = [...candidates];
+  const cards = [];
+  while (pool.length && cards.length < 3) {
+    const [card] = pool.splice(Math.floor(random() * pool.length), 1);
+    cards.push(card);
+  }
+  if (cards.length && !cards.some(card => card.kind === 'EVOLVE')) {
+    const evolutions = pool.filter(card => card.kind === 'EVOLVE');
+    if (evolutions.length) cards[cards.length - 1] = evolutions[Math.floor(random() * evolutions.length)];
+  }
+  return cards;
 }
 
-export function augmentOptions(player, enableUltimate = true) {
-  const specs = classes[player.classId];
-  const candidates = specs.filter(spec => enableUltimate || !spec.ultimate).slice(0, 3);
-  if (player.level >= 3 && (player.classId === 'mage' || player.classId === 'archer')) {
-    candidates[2] = specs[3];
-  }
-  if (player.level >= 4 && (player.classId === 'swordsman' || player.classId === 'tank')) {
-    candidates[1] = specs.find(spec => spec.id === (player.classId === 'swordsman' ? 101 : 306));
-  }
-  if (player.level >= 2 && ['Q', 'E', 'C'].some(slot => !player.skills.some(skill => skill.slot === slot))) {
-    const alternative = specs.find(spec => !spec.ultimate && !candidates.includes(spec) &&
-      !player.skills.some(skill => skill.skillId === spec.id));
-    if (alternative && player.skills.some(skill => skill.isEvolved)) candidates[0] = alternative;
-  }
-  return candidates.map(spec => {
+export function augmentOptions(player, random = Math.random) {
+  const freeSlots = ['Q', 'E', 'C'].filter(slot => !player.skills.some(skill => skill.slot === slot));
+  const candidates = [];
+  for (const spec of classes[player.classId] ?? []) {
+    if (spec.ultimate) continue;
     const owned = player.skills.find(skill => skill.skillId === spec.id);
-    const evolves = owned && !owned.isEvolved && !spec.ultimate && (enableUltimate || owned.skillLevel >= 2);
-    return {
-      kind: owned ? (evolves ? 'EVOLVE' : 'UPGRADE') : 'LEARN',
-      skillId: spec.id,
-      name: evolves ? evolvedNames[spec.id] : spec.name,
-      skillLevel: owned ? owned.skillLevel + (evolves && !enableUltimate ? 0 : 1) : 1,
-      isEvolved: Boolean(evolves || owned?.isEvolved),
-      slots: spec.ultimate ? ['R'] : ['Q', 'E', 'C'],
-    };
-  });
+    if (owned && !owned.isEvolved && owned.slot && evolvedNames[spec.id]) {
+      candidates.push({ kind: 'EVOLVE', skillId: spec.id, name: evolvedNames[spec.id],
+        skillLevel: owned.skillLevel, isEvolved: true, slots: [owned.slot] });
+    } else if (!owned && freeSlots.length) {
+      candidates.push({ kind: 'LEARN', skillId: spec.id, name: spec.name,
+        skillLevel: 1, isEvolved: false, slots: freeSlots });
+    }
+  }
+  return drawAugmentCards(candidates, random);
 }

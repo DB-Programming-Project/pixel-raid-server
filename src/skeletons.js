@@ -13,7 +13,7 @@ export function initSkeleton(enemy, monsterId, mini = false) {
   const hp = mini ? 80 : data.hp;
   Object.assign(enemy, { monsterId, hp, maxHp: hp, name: data.name, kind: data.kind,
     speed: mini ? 70 : data.speed, damage: mini ? 6 : data.basicDmg, cooldown: data.basicCd,
-    radius: mini ? Math.round(data.r * 0.61) : data.r, damageReduction: data.dr, mini,
+    radius: mini ? Math.round(data.r * 0.61) : data.r, damageReduction: mini ? 0 : data.dr, mini,
     direction: 'down', lockUntil: 0, nextBasic: 1.2, basicWait: 0,
     nextSkills: data.skills.map((_, index) => 3 + index * 2.5) });
 }
@@ -59,7 +59,7 @@ function begin(enemy, sk, basic, d, fs, emit, hits) {
   const duration = basic ? 1 : info[sk].dur;
   const action = { sk, basic, t: 0, d, ux, uy, fs, duration, hits, next: 0,
     tx: enemy.x + ux * distance, ty: enemy.y + uy * distance * 0.68 };
-  Object.assign(enemy, { action, direction, dir: [2, 6, 4, 0][d], state: 'warn', anim: 'attack', lockUntil: 0, basicWait: 0 });
+  Object.assign(enemy, { action, direction, dir: [2, 6, 4, 0][d], state: 'warn', anim: 'attack', basicWait: 0 });
   enemy.telegraph = shapeFor(enemy, action, 0, true);
   emit('monster:action', { enemyId: enemy.id, act: enemyAction(enemy), tele: enemy.telegraph });
 
@@ -146,6 +146,7 @@ export function stepSkeleton(room, enemy, dt, players, hurt, emit, clamp, move) 
   const data = species[enemy.monsterId - 1];
   const scale = enemy.mini ? 0.61 : 1;
   const range = canon(enemy.kind, true) * scale;
+  enemy.lockDir ??= snapDirection(deltaX, deltaY);
   const spot = attackSpot(enemy, target, enemy.lockDir, range, clamp);
   if (!enemy.mini) {
     for (const [index, special] of data.skills.entries()) {
@@ -174,9 +175,12 @@ export function stepSkeleton(room, enemy, dt, players, hurt, emit, clamp, move) 
         [{ p: 0.58, kind: 'circle', r: data.basicR, dmg: enemy.damage }]);
     }
   }
-  enemy.direction = directions[spot.d][2];
-  enemy.dir = [2, 6, 4, 0][spot.d];
   enemy.state = dist(enemy, spot) > 6 ? 'chase' : 'idle';
   enemy.anim = enemy.state === 'chase' ? 'walk' : 'idle';
-  if (enemy.state === 'chase') move(enemy, spot, enemy.speed * (enemy.elapsed < (enemy.slowUntil ?? 0) ? 0.5 : 1) * dt);
+  if (enemy.state === 'chase') {
+    const d = snapDirection(spot.x - enemy.x, spot.y - enemy.y);
+    enemy.direction = directions[d][2];
+    enemy.dir = [2, 6, 4, 0][d];
+    move(enemy, spot, enemy.speed * (enemy.elapsed < (enemy.slowUntil ?? 0) ? 0.5 : 1) * dt);
+  }
 }

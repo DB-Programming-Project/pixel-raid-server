@@ -116,23 +116,23 @@ test('local raid rules support four players from 1-1 through 1-10 and into pract
     assert.equal(startEvent.stage, stage);
     const { attemptId } = startEvent;
     let seq = 0;
-    if (stage === 5) {
+    assert.equal(startEvent.spawnIn, 0);
+    if (stage === 1) {
       step();
       const spawn = host.events.get('game:snapshot');
-      assert.equal(spawn.attemptId, attemptId);
-      for (const [classId, aimOffset] of [['archer', { x: 0, y: -200 }], ['mage', { x: -50, y: -200 }]]) {
-        const index = spawn.players.findIndex(player => player.classId === classId);
-        const player = spawn.players[index];
-        assert.equal(player.anim, 'idle');
-        await party[index].input('input:cast', {
-          attemptId, seq: ++seq, slot: 'Q', aimX: player.x + aimOffset.x, aimY: player.y + aimOffset.y,
-        });
-        const cast = host.events.get('fx:cast');
-        assert.equal(cast.userId, player.id);
-        assert.ok(Math.abs(cast.aim - Math.atan2(aimOffset.y, Math.abs(aimOffset.x))) < 1e-9);
-        assert.ok(cast.aimY < cast.y - 150);
-        if (aimOffset.x === 0) assert.ok(Math.abs(cast.aimX - cast.x) < 1e-9);
-        else assert.ok(cast.aimX < cast.x);
+      assert.deepEqual(spawn.players.map(({x,y}) => [x,y]), [[250,260],[250,340],[250,420],[250,500]]);
+      assert.ok(distance(spawn.boss, { x: 920, y: 410 }) < 5);
+    }
+    if (stage === 6) {
+      const weapon = [...storage.loot.values()].find(entry => entry.kind === 'ITEM');
+      const owner = party.find(socket => socket.data.user.userId === weapon.recipientId);
+      assert.equal((await owner.request('loot:equip', { inventoryId: weapon.inventoryId })).ok, true);
+    }
+    if (stage === 5) {
+      step();
+      for (const socket of party) {
+        const player = socket.events.get('game:snapshot').players.find(p => p.id === socket.data.user.userId);
+        assert.deepEqual(player.skills, []);
       }
     }
     for (let frame = 0; frame < (stage === 10 ? 14000 : 1800); frame++) {
@@ -147,20 +147,20 @@ test('local raid rules support four players from 1-1 through 1-10 and into pract
           const target = stage === 10 ? combatTarget(player, snap.enemies[0], index) : { x, y };
           await socket.input('input:move', { attemptId, seq: ++seq, x: Math.round(target.x), y: Math.round(target.y) });
           await socket.input('input:attack', { attemptId, seq: ++seq, aimX: x, aimY: y });
-          await socket.input('input:cast', { attemptId, seq: ++seq, slot: 'Q', aimX: x, aimY: y });
         }
       }
       step();
     }
     const state = host.events.get('game:snapshot');
-    assert.equal(state.phase, 'loot', 'stage ' + stage);
+    assert.equal(state.phase, 'loot', 'stage ' + stage + ', remaining HP ' + state.boss.hp);
     if (stage <= 4) assert.equal(state.coop.gauge, 0);
     if (stage === 5) assert.ok(state.coop.gauge > 0);
     if (stage === 10) assert.equal(state.coop.gauge, 100);
     assert.equal(host.events.has('combo_started'), false);
 
     if (stage % 10 === 0) {
-      assert.ok(state.players.every(p => p.lv === stage / 10 + 1));
+      assert.ok(state.players.every(p => p.lv === stage / 10 + 1 && Number.isInteger(p.maxHp)));
+      assert.ok(state.players[0].cards.every(card => card.kind === 'LEARN'));
       for (const socket of party) {
         assert.equal((await socket.request('card:pick', { attemptId, index: 0 })).ok, true);
       }
@@ -177,7 +177,9 @@ test('local raid rules support four players from 1-1 through 1-10 and into pract
         assert.ok(interaction?.distancePx <= 60);
         assert.equal(raid.getRewardInteraction({ ...request, attemptId: 'stale' }), null);
         const classes = host.events.get('game:snapshot').players.filter(p => p.hp > 0).map(p => p.classId);
-        reward = await storage.openGroundLoot({ attemptId, classes, userId: 1, random: () => 0.5 });
+        reward = await storage.openGroundLoot({ attemptId, classes, userId: 1, random: () => 0.99 });
+        // Keep this progression test independent of boss balance before the first skill offer.
+        reward.weapon.atk = 800;
         storage.readGroundLoot = async () => reward;
         await raid.onRewardCommitted({ action: 'claimReward', runId: 1, result: reward });
         assert.equal(host.events.get('loot:dropped').rewardId, attemptId);
@@ -204,11 +206,15 @@ test('local raid rules support four players from 1-1 through 1-10 and into pract
       }
     }
     if (stage < 10) {
-      for (let i = 0; i < (stage <= 4 ? 110 : 48); i++) { step(); await Promise.resolve(); }
+      for (let i = 0; i < (stage <= 4 ? 124 : 48); i++) { step(); await Promise.resolve(); }
       assert.equal(host.events.get('stage:start').attemptId, attemptId, 'do not advance before the reward delay');
     }
+    if (stage === 10) {
+      for (let i = 0; i < 48; i++) { step(); await Promise.resolve(); }
+      assert.equal(host.events.get('stage:start').attemptId, attemptId, 'wait at least 4.5 seconds from boss clear');
+    }
     if (stage === 1) await host.disconnect();
-    for (let i = 0; i < 15; i++) { step(); await Promise.resolve(); }
+    for (let i = 0; i < 23; i++) { step(); await Promise.resolve(); }
     if (stage === 1) {
       const advanced = party[1].events.get('stage:start');
       assert.equal(advanced.stage, 2, 'server advances while the host is disconnected');
@@ -235,6 +241,35 @@ test('local raid rules support four players from 1-1 through 1-10 and into pract
   for (let i = 0; i < 67; i++) step();
   assert.equal(host.events.get('combo_resolved').success, true);
   assert.equal(host.events.get('game:snapshot').coop.gauge, 0);
+  for (let i = 0; i < 31; i++) step();
+  const spawn = host.events.get('game:snapshot');
+  for (const [classId, aimOffset] of [['archer', { x: 0, y: -200 }], ['mage', { x: -50, y: -200 }]]) {
+    const index = spawn.players.findIndex(player => player.classId === classId);
+    const player = spawn.players[index];
+    assert.equal(player.anim, 'idle');
+    await party[index].input('input:cast', {
+      attemptId: practice.attemptId, seq: 2, slot: 'Q', aimX: player.x + aimOffset.x, aimY: player.y + aimOffset.y,
+    });
+    const cast = host.events.get('fx:cast');
+    assert.equal(cast.userId, player.id);
+    assert.ok(Math.abs(cast.aim - Math.atan2(aimOffset.y, Math.abs(aimOffset.x))) < 1e-9);
+    assert.ok(cast.aimY < cast.y - 150);
+    if (aimOffset.x === 0) assert.ok(Math.abs(cast.aimX - cast.x) < 1e-9);
+    else assert.ok(cast.aimX < cast.x);
+  }
+  assert.equal((await party[3].request('room:leave', {})).ok, true);
+  assert.equal(host.events.get('game:over').result, 'quit');
+  assert.equal(storage.runs.get(1).result, undefined);
+});
+
+test('explicit leave during combat ends the raid for the whole party', async t => {
+  const { start, storage } = makeParty(t);
+  const { party, roomId } = await start();
+  assert.equal((await party[2].request('room:leave', {})).ok, true);
+  assert.ok(party.every(socket => socket.events.get('game:over')?.result === 'quit'));
+  await Promise.resolve();
+  assert.equal(storage.runs.get(1).result, 'quit');
+  assert.equal((await party[1].request('room:join', { roomId })).error.code, 'NOT_FOUND');
 });
 
 test('a disconnected player can rejoin a failed stage and retry with a new sequence', async t => {

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { beginBoss, beginPractice, castBossSkill, damageBoss, damageEnemy, startCombo, tick } from '../src/combat.js';
-import { classes } from '../src/skills.js';
+import { augmentOptions, classes } from '../src/skills.js';
 import { queueUnitySkill, skillTimings } from '../src/unity-skills.js';
 
 test('weapon lifesteal heals only missing HP and sends the actual healing amount', () => {
@@ -9,12 +9,12 @@ test('weapon lifesteal heals only missing HP and sends the actual healing amount
   beginBoss(room);
   room.boss.elapsed = 4;
   const player = {
-    userId: 1, x: 640, y: 480, hp: 95, maxHp: 100, totalDamage: 0,
+    userId: 1, x: 920, y: 480, hp: 95, maxHp: 100, totalDamage: 0,
     weapon: { vamp: 10 }, buffs: {},
   };
   const events = [];
   const emit = (name, event) => events.push([name, event]);
-  const aim = { x: 640, y: 330 };
+  const aim = { x: room.boss.x, y: room.boss.y };
   assert.equal(damageBoss(room, player, aim, { damage: 100, range: 200 }, emit, () => 0.5), true);
   assert.equal(player.hp, 100);
   assert.deepEqual(events.map(([name, event]) => [name, event.target, event.amount, event.heal]), [
@@ -130,6 +130,7 @@ test('slime attacks use the announced ground target and the lord alternates atta
 test('four classes unlock the damage gauge and a manual combo consumes it once', () => {
   const { room, events, advance, player, emit } = encounter();
   room.stage = 10;
+  room.boss.elapsed = 0;
   player.classId = 'swordsman';
   const addMember = (userId, classId) => {
     room.members.set(userId, { ...player, userId, classId, socketId: 'member-' + userId, buffs: {}, cd: {} });
@@ -155,6 +156,58 @@ test('four classes unlock the damage gauge and a manual combo consumes it once',
   assert.equal(events.filter(event => event.type === 'combo_resolved' && event.success).length, 1);
 });
 
+test('random augments offer three choices and include an evolution when available', () => {
+  const mage = { classId: 'mage', skills: [{ skillId: 204, slot: 'Q', skillLevel: 1 }] };
+  const cards = augmentOptions(mage, () => 0);
+  assert.equal(cards.length, 3);
+  assert.equal(cards.at(-1).kind, 'EVOLVE');
+  assert.equal(cards.at(-1).skillId, 204);
+  assert.equal(cards.at(-1).skillLevel, 1);
+  assert.ok(cards.slice(0, 2).every(card => card.kind === 'LEARN' && card.slots.join(',') === 'E,C'));
+  mage.skills.push({ skillId: 201, slot: 'E', isEvolved: true }, { skillId: 202, slot: 'C', isEvolved: true });
+  assert.deepEqual(augmentOptions(mage, () => 0).map(card => card.kind), ['EVOLVE']);
+  mage.skills[0].isEvolved = true;
+  assert.deepEqual(augmentOptions(mage), []);
+});
+
+test('Unity bleed applies nine half-damage ticks over 4.5 seconds', () => {
+  const { player, room, events, advance, emit } = encounter();
+  const bleed = classes.swordsman.find(skill => skill.id === 103);
+  assert.ok(queueUnitySkill(room, player, room.boss, bleed, { isEvolved: false }, emit));
+  advance(0.25);
+  const dots = room.skillHits.filter(hit => hit.dotEnemy);
+  assert.equal(dots.length, 9);
+  assert.equal(dots[1].at - dots[0].at, 0.5);
+  assert.ok(Math.abs(dots.at(-1).at - dots[0].at - 4) < 1e-9);
+  advance(4.55);
+  assert.equal(events.filter(event => event.type === 'fx:hit' && event.amount === 3.5).length, 9);
+});
+
+test('rage powers basic attacks immediately and glacial prison sets up shatter', () => {
+  const rage = encounter();
+  const rageSkill = classes.tank.find(skill => skill.id === 307);
+  assert.ok(queueUnitySkill(rage.room, rage.player, rage.room.boss, rageSkill, { isEvolved: false }, rage.emit));
+  assert.equal(rage.player.power, 1.4);
+  assert.equal(rage.player.buffs.power, 6);
+  const hp = rage.room.boss.hp;
+  assert.ok(damageBoss(rage.room, rage.player, null, { damage: 10, range: 100, basic: true }, rage.emit));
+  assert.equal(rage.room.boss.hp, hp - 14);
+  assert.ok(queueUnitySkill(rage.room, rage.player, rage.room.boss, rageSkill, { isEvolved: true }, rage.emit));
+  assert.equal(rage.player.power, 1.5);
+  assert.equal(rage.player.buffs.power, 8);
+
+  const ice = encounter();
+  const iceSkill = classes.mage.find(skill => skill.id === 204);
+  const initialHp = ice.room.boss.hp;
+  assert.ok(queueUnitySkill(ice.room, ice.player, ice.room.boss, iceSkill, { isEvolved: true }, ice.emit));
+  ice.advance(0.4);
+  assert.ok(ice.room.boss.stunUntil - ice.room.boss.elapsed > 1.29);
+  const beforeShatter = ice.room.boss.hp;
+  assert.ok(beforeShatter < initialHp);
+  ice.advance(1.25);
+  assert.equal(ice.room.boss.hp, beforeShatter - 70);
+});
+
 test('a downed weapon recipient revives as the reward chest appears', () => {
   const { room, events, advance, player, emit } = encounter();
   room.stage = 5;
@@ -165,10 +218,10 @@ test('a downed weapon recipient revives as the reward chest appears', () => {
   assert.equal(archer.hp, 0);
   advance(1.5);
   assert.equal(room.phase, 'loot');
-  assert.equal(archer.hp, 40);
+  assert.equal(archer.hp, 50);
   assert.equal(player.hp, 100);
   assert.deepEqual(events.filter(event => ['player:revived', 'chest:spawn'].includes(event.type)), [
-    { type: 'player:revived', userId: archer.userId, hp: 40 },
+    { type: 'player:revived', userId: archer.userId, hp: 50 },
     { type: 'chest:spawn', ...room.chest },
   ]);
 });
@@ -331,6 +384,7 @@ test('skeleton actions lock their landing point and the telegraph governs damage
   advance(0.05);
   const attack = events.find(event => event.type === 'monster:action');
   assert.equal(attack.enemyId, 'boss');
+  assert.ok(room.boss.lockUntil > room.boss.elapsed + 2);
   assert.deepEqual(attack.act, { sk: 0, basic: true, t: 0, d: 3, ux: 1, uy: 0,
     tx: player.x, ty: player.y, fs: 1 });
   assert.equal(attack.tele.pts[0].x, attack.act.tx);

@@ -1,29 +1,36 @@
-import { randomInt } from 'node:crypto';
 import { query, one, insert } from '../db/store.js';
 import { runCommand, bump, state } from './commands.js';
 import { id, ensure } from '../errors.js';
 import { storedSlot, unitySkill, firstFreeNormalSlot } from './skill-slots.js';
+import { drawAugmentCards } from '../skills.js';
 
 // 전투 계산 없이 직업 마스터와 이미 보유한 스킬로 개인별 선택지를 만든다.
 async function createOffers(db, runId, attemptId) {
   const players = await query(db, 'SELECT id, class_id, level FROM run_players WHERE run_id=? ORDER BY seat_no', [runId]);
   const offers = [];
   for (const player of players) {
-    const choices = await query(db, `SELECT s.id AS skillId, p.skill_level, p.is_evolved
+    const choices = await query(db, `SELECT s.id AS skillId, s.evolved_name, p.skill_level, p.is_evolved, p.slot
       FROM skills s LEFT JOIN player_skills p ON p.skill_id=s.id AND p.run_player_id=? WHERE s.class_id=? AND s.kind<>'ult'`,
       [player.id, player.class_id]);
-    state(choices.length > 0, 'NO_ELIGIBLE_SKILL');
+    const occupied = new Set(choices.map(choice => choice.slot).filter(Boolean));
+    const candidates = [];
+    for (const choice of choices) {
+      if (!choice.skill_level && firstFreeNormalSlot(occupied)) {
+        candidates.push({ kind: 'LEARN', skillId: choice.skillId });
+      } else if (choice.slot && !choice.is_evolved && choice.evolved_name) {
+        candidates.push({ kind: 'EVOLVE', skillId: choice.skillId });
+      }
+    }
+    const cards = drawAugmentCards(candidates);
+    if (!cards.length) continue;
     const offerId = await insert(db, 'INSERT INTO augment_offers (run_id,attempt_id,run_player_id) VALUES (?,?,?)',
       [runId, attemptId, player.id]);
     const options = [];
-    while (options.length < 3 && choices.length) {
-      const [choice] = choices.splice(randomInt(choices.length), 1);
-      let kind = 'LEARN';
-      if (choice.skill_level) kind = choice.skill_level >= 2 && !choice.is_evolved ? 'EVOLVE' : 'UPGRADE';
+    for (const { kind, skillId } of cards) {
       const optionNo = options.length + 1;
       const optionId = await insert(db, 'INSERT INTO augment_options (offer_id,option_no,kind,skill_id) VALUES (?,?,?,?)',
-        [offerId, optionNo, kind, choice.skillId]);
-      options.push({ id: optionId, optionNo, kind, skillId: choice.skillId });
+        [offerId, optionNo, kind, skillId]);
+      options.push({ id: optionId, optionNo, kind, skillId });
     }
     offers.push({ playerId: player.id, offerId, options });
   }
@@ -70,7 +77,7 @@ async function selectAugment(args) {
       state(slot === null, 'SLOT_INVALID');
       state(current, 'INVALID_OPTION');
       if (option.kind === 'EVOLVE') {
-        state(!current.is_evolved && current.skill_level >= 2, 'INVALID_OPTION');
+        state(!current.is_evolved, 'INVALID_OPTION');
         await query(db, 'UPDATE player_skills SET is_evolved=1 WHERE id=?', [current.id]);
       } else {
         await query(db, 'UPDATE player_skills SET skill_level=skill_level+1 WHERE id=?', [current.id]);

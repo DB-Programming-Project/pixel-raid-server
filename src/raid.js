@@ -2,7 +2,8 @@ import { randomInt, randomUUID } from 'node:crypto';
 import { enemyAction } from './skeletons.js';
 import { queueUnitySkill, unitySkill } from './unity-skills.js';
 import { beginBoss, castBossSkill, center, clampPosition, distance, heroStats, isBossStage, mapSize, queueBasicAttack, beginPractice, hasComboParty, resetStage, startCombo, tick } from './combat.js';
-import { augmentOptions, classes, starterSkills } from './skills.js';
+import { augmentOptions, classes } from './skills.js';
+import { classRewardDelayMs, weaponRewardDelayMs, finalBossDelayMs } from './reward-timing.js';
 
 const error = (code, message) => ({ ok: false, error: { code, message } });
 const waiting = p => ({ userId: p.userId, nickname: p.nickname, classId: p.classId, ready: p.ready, weapon: p.weapon });
@@ -10,6 +11,8 @@ const point = (x, y) => Number.isInteger(x) && Number.isInteger(y) && x >= 0 && 
 const invalid = () => error('INVALID_STATE', '지금은 할 수 없는 행동입니다.');
 const tooFar = () => error('TOO_FAR', '대상에 더 가까이 이동하세요.');
 const ok = { ok: true };
+const maxHealth = player => Math.round(
+  (heroStats[player.classId ?? 'unassigned'].hp + (player.weapon?.hp ?? 0)) * 1.12 ** (player.level - 1));
 const roomCodeAlphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
 const roomCodePattern = /^[A-Z0-9]{4}$/;
 
@@ -39,13 +42,15 @@ export function createRaid(io, storage, { random = Math.random, reconnectMs = 30
   function prepareAugments(room) {
     if (room.mode === 'PRACTICE' || room.phase !== 'cleared' || !isBossStage(room.stage) || room.reward) return;
     room.reward = { kind: 'AUGMENT' };
+    if (room.stage === 10) room.advanceAt = Date.now() + finalBossDelayMs;
     for (const member of room.members.values()) {
       member.level++;
-      member.maxHp *= 1.12;
-      member.maxMp *= 1.1;
+      member.maxHp = maxHealth(member);
+      member.maxMp = Math.round(heroStats[member.classId ?? 'unassigned'].mp * 1.1 ** (member.level - 1));
       member.hp = member.maxHp;
       member.mp = member.maxMp;
-      member.cards = augmentOptions(member, false);
+      const cards = augmentOptions(member, random);
+      member.cards = cards.length ? cards : null;
     }
   }
 
@@ -96,14 +101,15 @@ export function createRaid(io, storage, { random = Math.random, reconnectMs = 30
     }
     if ([...room.members.values()].some(p => p.cards)) return;
     if (room.pendingReward || room.advanceBlocked) return;
-    const delay = room.reward.kind === 'CLASS' ? 5600
-      : room.reward.kind === 'ITEM' && room.reward.status !== 'SKIPPED' ? 2500 : 0;
+    const delay = room.reward.kind === 'CLASS' ? classRewardDelayMs
+      : room.reward.kind === 'ITEM' && room.reward.status !== 'SKIPPED' ? weaponRewardDelayMs : 0;
     room.advanceAt ??= Date.now() + delay;
     if (Date.now() < room.advanceAt) return;
     room.pendingReward = true;
     Promise.resolve().then(() => storage.advanceAfterReward?.(room.runId, room.stage)
       ?? { stageId: room.stage === 10 ? 10 : room.stage + 1, mode: room.stage === 10 ? 'PRACTICE' : 'CAMPAIGN' })
       .then(next => {
+        if (room.quitRequested) return;
         room.stage = next.stageId;
         room.mode = next.mode ?? 'CAMPAIGN';
         startStage(room, next.attemptNo ?? 1);
@@ -141,7 +147,10 @@ export function createRaid(io, storage, { random = Math.random, reconnectMs = 30
 
   async function finish(room, result) {
     if (room.phase === 'ending' || room.status === 'closed') return;
-    if (room.mode === 'PRACTICE') return closeRoom(room);
+    if (room.mode === 'PRACTICE') {
+      announceGameOver(room, result);
+      return closeRoom(room);
+    }
     room.phase = 'ending';
     room.result = result;
     try {
@@ -157,8 +166,14 @@ export function createRaid(io, storage, { random = Math.random, reconnectMs = 30
       console.error('finishRun failed', err);
       return;
     }
-    emit(room, 'game:over', { runId: room.runId, result, maxStage: room.stage });
+    announceGameOver(room, result);
     closeRoom(room);
+  }
+
+  function announceGameOver(room, result) {
+    if (room.gameOverSent) return;
+    room.gameOverSent = true;
+    emit(room, 'game:over', { runId: room.runId, result, maxStage: room.stage });
   }
 
   function closeRoom(room) {
@@ -174,10 +189,10 @@ export function createRaid(io, storage, { random = Math.random, reconnectMs = 30
   }
 
   function leave(room, p) {
-    if (room.pendingReward || [...room.members.values()].some(member => member.augmentPending) || room.phase === 'starting') return invalid();
-    if (membership.get(p.userId) === room.id) membership.delete(p.userId);
-    p.socketId = null;
+    if (room.phase === 'starting') return invalid();
     if (room.status === 'waiting') {
+      if (membership.get(p.userId) === room.id) membership.delete(p.userId);
+      p.socketId = null;
       room.members.delete(p.userId);
       if (!room.members.size) {
         if (room.host === p.userId) closeRoom(room);
@@ -188,9 +203,17 @@ export function createRaid(io, storage, { random = Math.random, reconnectMs = 30
     } else {
       p.left = true;
       p.hp = 0;
-      void finish(room, 'quit');
+      room.quitRequested = true;
+      announceGameOver(room, 'quit');
+      finishQuit(room);
     }
     return ok;
+  }
+
+  function finishQuit(room) {
+    if (!room.pendingReward && ![...room.members.values()].some(member => member.augmentPending)) {
+      void finish(room, 'quit');
+    }
   }
 
   function snapshot(room) {
@@ -254,11 +277,15 @@ export function createRaid(io, storage, { random = Math.random, reconnectMs = 30
         }
         continue;
       }
+      if (room.quitRequested) {
+        finishQuit(room);
+        continue;
+      }
       for (const p of room.members.values()) {
         if (!p.left && !p.socketId && p.expires <= now) leave(room, p);
         if (room.status === 'closed' || room.phase === 'ending') break;
       }
-      if (room.status === 'closed' || room.phase === 'ending') continue;
+      if (room.status === 'closed' || room.phase === 'ending' || room.quitRequested) continue;
       tick(room, 0.05, (event, payload) => emit(room, event, payload), random);
       if (room.mode === 'PRACTICE') {
         if (room.phase === 'combat' && !active(room).length) startStage(room);
@@ -316,7 +343,7 @@ export function createRaid(io, storage, { random = Math.random, reconnectMs = 30
       const code = entered.trim().toUpperCase();
       const room = rooms.get(roomCodePattern.test(code) ? roomIdsByCode.get(code) : entered.trim());
       if (!room) return error('NOT_FOUND', '방을 찾을 수 없습니다.');
-      if (room.status === 'starting') return invalid();
+      if (room.status === 'starting' || room.quitRequested) return invalid();
       if (roomForUser() && roomForUser() !== room) return invalid();
       let p = playerFor(room);
       if (room.status === 'playing' && (!p || p.left || (!p.socketId && p.expires <= Date.now()))) {
@@ -355,7 +382,7 @@ export function createRaid(io, storage, { random = Math.random, reconnectMs = 30
       bind(name, data => {
         const room = roomForUser();
         const p = playerFor(room);
-        if (!p || p.socketId !== socket.id || p.left || ['starting', 'ending'].includes(room.phase)) return invalid();
+        if (!p || p.socketId !== socket.id || p.left || room.quitRequested || ['starting', 'ending'].includes(room.phase)) return invalid();
         if (input) {
           if (data.attemptId !== room.attemptId || !Number.isSafeInteger(data.seq) || data.seq <= p.seq) {
             return error('STALE_INPUT', '시도 ID와 입력 순서를 확인하세요.');
@@ -371,9 +398,9 @@ export function createRaid(io, storage, { random = Math.random, reconnectMs = 30
     }
 
     action('room:leave', (room, p) => {
-      if (room.status !== 'waiting') return invalid();
+      const waitingRoom = room.status === 'waiting';
       const result = leave(room, p);
-      if (result.ok) socket.leave(room.id);
+      if (result.ok && waitingRoom) socket.leave(room.id);
       return result;
     });
     action('lobby:ready', (room, p, { ready }) => {
@@ -396,19 +423,20 @@ export function createRaid(io, storage, { random = Math.random, reconnectMs = 30
             if (!member.socketId) leave(room, member);
           }
         };
+        const players = [p, ...[...room.members.values()].filter(member => member !== p)];
         try {
           if (storage.isStageAvailable && !(await storage.isStageAvailable(1))) {
             restoreLobby();
             return error('STAGE_DRAFT', '첫 스테이지가 아직 발행되지 않았습니다.');
           }
-          const players = [p, ...[...room.members.values()].filter(member => member !== p)];
           room.runId = await storage.startRun(room.id, players.map(waiting), room.host);
         } catch (err) {
           restoreLobby();
           throw err;
         }
+        room.members = new Map(players.map(member => [member.userId, member]));
         room.status = 'playing';
-        for (const member of room.members.values()) {
+        for (const member of players) {
           Object.assign(member, { level: 1, totalDamage: 0, deaths: 0, maxHp: 100, maxMp: 40, speed: 175, inventory: [],
             mp: 40, face: 1, cd: {}, skills: [],
             buffs: {}, attackCd: 0, builds: [] });
@@ -508,12 +536,13 @@ export function createRaid(io, storage, { random = Math.random, reconnectMs = 30
       if (card.kind === 'LEARN') {
         slot ??= card.slots.find(candidate => !skills.some(owned => owned.slot === candidate));
         if (!card.slots.includes(slot)) return error('SLOT_INVALID', '스킬에 맞는 슬롯을 선택하세요.');
-        const replaced = skills.find(owned => owned.slot === slot);
-        if (replaced) replaced.slot = null;
+        if (skills.some(owned => owned.slot === slot)) return error('SLOT_INVALID', '빈 스킬 슬롯을 선택하세요.');
         skill = { skillId: card.skillId, skillLevel: 1, slot, isEvolved: false };
         skills.push(skill);
       } else {
-        if (slot !== undefined) return error('SLOT_INVALID', '강화에는 슬롯을 지정하지 않습니다.');
+        if (!skill?.slot || skill.isEvolved || (slot !== undefined && slot !== skill.slot)) {
+          return error('SLOT_INVALID', '진화할 스킬의 기존 슬롯을 확인하세요.');
+        }
         skill.skillLevel = card.skillLevel;
         if (card.kind === 'EVOLVE') skill.isEvolved = true;
       }
@@ -533,7 +562,7 @@ export function createRaid(io, storage, { random = Math.random, reconnectMs = 30
       return { ok: true, data: p.augmentChoice.skill };
     });
     action('skill:slot', async (room, p, { attemptId, skillId, slot }) => {
-      if (attemptId !== room.attemptId || room.pendingReward || p.augmentPending ||
+      if (attemptId !== room.attemptId || room.pendingReward || p.augmentPending || p.cards ||
           !['loot', 'portal'].includes(room.phase)) return invalid();
       if (typeof skillId !== 'number' || !Number.isSafeInteger(skillId)) {
         return error('BAD_REQUEST', '스킬 ID를 확인하세요.');
@@ -602,7 +631,7 @@ export function createRaid(io, storage, { random = Math.random, reconnectMs = 30
         const recipient = room.members.get(reward.recipientId);
         if (reward.kind === 'CLASS') {
           recipient.classId = reward.classId;
-          recipient.skills = starterSkills(recipient.classId, false);
+          recipient.skills = [];
           const stats = heroStats[recipient.classId];
           Object.assign(recipient, { maxHp: stats.hp, hp: stats.hp, maxMp: stats.mp, mp: stats.mp, speed: stats.speed });
         } else {
@@ -636,17 +665,17 @@ export function createRaid(io, storage, { random = Math.random, reconnectMs = 30
     });
 
     action('loot:equip', async (room, p, { inventoryId }) => {
-      if (room.pendingReward || (room.phase !== 'portal' && room.phase !== 'loot')) return invalid();
+      if (room.pendingReward || !['combat', 'portal', 'loot'].includes(room.phase)) return invalid();
       const weapon = p.inventory.find(item => item.inventoryId === inventoryId);
       if (!weapon) return invalid();
       room.pendingReward = true;
       try {
-        await storage.equipLoot?.({ runId: room.runId, userId, inventoryId });
+        if (room.mode !== 'PRACTICE') await storage.equipLoot?.({ runId: room.runId, userId, inventoryId });
       } finally {
         room.pendingReward = false;
       }
       p.weapon = weapon;
-      p.maxHp = (heroStats[p.classId].hp + (weapon.hp ?? 0)) * 1.12 ** (p.level - 1);
+      p.maxHp = maxHealth(p);
       p.hp = Math.min(p.hp, p.maxHp);
       return ok;
     });
