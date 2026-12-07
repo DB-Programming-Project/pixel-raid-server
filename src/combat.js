@@ -41,6 +41,7 @@ export function resetStage(room) {
   room.reward = null;
   room.boss = null;
   room.chest = null;
+  room.combo = null;
   room.phaseTime = 0;
   [...room.members.values()].forEach((p, i) => {
     if (p.left) return;
@@ -98,6 +99,59 @@ export function beginPractice(room, random) {
     player.castLockedUntil = 0;
   }
   return { stage: room.stage, spawnIn: 0 };
+}
+
+const comboTiming = { beam: 2.4, damage: 3.3, end: 4.6, protection: 5.2 };
+
+export function hasComboParty(room) {
+  const party = [...room.members.values()].filter(player => !player.left);
+  return party.length === 4 && new Set(party.map(player => player.classId)
+    .filter(classId => classId && classId !== 'unassigned')).size === 4;
+}
+
+export function startCombo(room, player, comboId, emit) {
+  if (!player.hp || room.phase !== 'combat' || room.combo ||
+      (room.mode !== 'PRACTICE' && room.boss.elapsed < 3.5)) return 'INVALID_STATE';
+  if (!hasComboParty(room)) return 'INVALID_STATE';
+  const tank = [...room.members.values()].find(member => member.classId === 'tank' && member.hp > 0 && member.socketId);
+  if (!tank) return 'INVALID_STATE';
+  if ((room.comboGauge ?? 0) < 100) return 'GAUGE';
+
+  room.comboGauge = 0;
+  room.combo = { comboId, ownerId: tank.userId, cx: tank.x, cy: tank.y, elapsed: 0, phase: 'guard', player };
+  for (const member of room.members.values()) {
+    if (member.hp > 0) member.buffs.comboProtection = comboTiming.protection;
+  }
+  emit('combo_started', { comboId, ownerId: tank.userId, durationMs: comboTiming.end * 1000 });
+  return null;
+}
+
+function updateCombo(room, dt, emit, random) {
+  const combo = room.combo;
+  if (!combo) return;
+  if (room.phase !== 'combat') {
+    room.combo = null;
+    return;
+  }
+  combo.elapsed += dt;
+  if (combo.elapsed + 1e-9 >= comboTiming.end) {
+    room.combo = null;
+    return;
+  }
+  if (combo.phase === 'guard' && combo.elapsed + 1e-9 >= comboTiming.beam) {
+    const target = activeEnemies(room)[0];
+    if (target) Object.assign(combo, { phase: 'fire', tx: target.x, ty: target.y });
+  }
+  if (combo.phase === 'fire' && !combo.hit && combo.elapsed + 1e-9 >= comboTiming.damage) {
+    combo.hit = true;
+    for (const enemy of activeEnemies(room)) {
+      const boss = enemy === room.boss && room.mode !== 'PRACTICE' && isBossStage(room.stage);
+      damageEnemy(room, enemy, combo.player, null, {
+        damage: boss ? enemy.maxHp * 0.18 : 400, range: Infinity, raw: true, noComboCharge: true,
+      }, emit, random);
+    }
+    emit('combo_resolved', { comboId: combo.comboId, success: true });
+  }
 }
 
 function move(entity, to, amount) {
@@ -168,6 +222,7 @@ export function tick(room, dt, emit, random = Math.random) {
       if (distance(p, p.target) < 1) p.target = null;
     }
   }
+  updateCombo(room, dt, emit, random);
   if (room.phase === 'practice-rest') {
     if (room.phaseTime + 1e-9 >= 1.5) beginPractice(room, random);
     return;
@@ -175,6 +230,11 @@ export function tick(room, dt, emit, random = Math.random) {
   if (room.phase === 'cleared' && room.phaseTime >= 1.4) {
     room.phase = 'loot';
     if (!isBossStage(room.stage)) {
+      for (const player of room.members.values()) {
+        if (player.left || player.hp > 0) continue;
+        player.hp = Math.max(1, Math.ceil(player.maxHp * 0.4));
+        emit('player:revived', { userId: player.userId, hp: player.hp });
+      }
       room.chest = { ...center };
       emit('chest:spawn', room.chest);
     }
@@ -235,7 +295,7 @@ export function tick(room, dt, emit, random = Math.random) {
       if (distance(p.impact ?? boss, player) > spec.range) continue;
       const angle = Math.atan2(player.y - boss.y, player.x - boss.x);
       if (p.kind === 'fire' && Math.cos(angle - p.angle) < Math.cos(Math.PI / 6)) continue;
-      if (player.buffs.dashInvulnerable > 0) continue;
+      if (player.buffs.dashInvulnerable > 0 || player.buffs.comboProtection > 0) continue;
       if (spec.slow) {
         player.buffs.slow = Math.max(player.buffs.slow ?? 0, spec.slow);
         continue;
@@ -291,7 +351,7 @@ export function activeEnemies(room) {
 }
 
 function hurtPlayer(room, player, amount, sourceId, emit, linked = false) {
-  if (player.buffs.dashInvulnerable > 0) return;
+  if (player.buffs.dashInvulnerable > 0 || player.buffs.comboProtection > 0) return;
   const cast = player.castMotion;
   if (cast?.invuln.length) {
     const elapsed = room.boss.elapsed - cast.at;
@@ -450,6 +510,9 @@ export function damageEnemy(room, boss, player, aim, spec, emit, random = Math.r
     (player.buffs.zerk > 0 ? 1.8 : 1) * (crit ? 1.8 : 1)));
   boss.hp -= damage;
   player.totalDamage += damage;
+  if (!spec.noComboCharge && damage > 0 && room.members?.get(player.userId) === player && hasComboParty(room)) {
+    room.comboGauge = Math.min(100, (room.comboGauge ?? 0) + damage * 0.045);
+  }
   const event = { target: boss.id ?? 'boss', amount: damage, crit, heal: false, x: boss.x, y: boss.y };
   if (room.unityCombat) Object.assign(event, { sourceId: player.userId, hpAfter: Math.ceil(boss.hp) });
   emit('fx:hit', event);

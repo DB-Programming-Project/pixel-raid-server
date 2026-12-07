@@ -116,6 +116,25 @@ test('local raid rules support four players from 1-1 through 1-10 and into pract
     assert.equal(startEvent.stage, stage);
     const { attemptId } = startEvent;
     let seq = 0;
+    if (stage === 5) {
+      step();
+      const spawn = host.events.get('game:snapshot');
+      assert.equal(spawn.attemptId, attemptId);
+      for (const [classId, aimOffset] of [['archer', { x: 0, y: -200 }], ['mage', { x: -50, y: -200 }]]) {
+        const index = spawn.players.findIndex(player => player.classId === classId);
+        const player = spawn.players[index];
+        assert.equal(player.anim, 'idle');
+        await party[index].input('input:cast', {
+          attemptId, seq: ++seq, slot: 'Q', aimX: player.x + aimOffset.x, aimY: player.y + aimOffset.y,
+        });
+        const cast = host.events.get('fx:cast');
+        assert.equal(cast.userId, player.id);
+        assert.ok(Math.abs(cast.aim - Math.atan2(aimOffset.y, Math.abs(aimOffset.x))) < 1e-9);
+        assert.ok(cast.aimY < cast.y - 150);
+        if (aimOffset.x === 0) assert.ok(Math.abs(cast.aimX - cast.x) < 1e-9);
+        else assert.ok(cast.aimX < cast.x);
+      }
+    }
     for (let frame = 0; frame < (stage === 10 ? 14000 : 1800); frame++) {
       const snap = host.events.get('game:snapshot');
       if (snap?.attemptId === attemptId && snap.phase === 'loot' &&
@@ -135,6 +154,11 @@ test('local raid rules support four players from 1-1 through 1-10 and into pract
     }
     const state = host.events.get('game:snapshot');
     assert.equal(state.phase, 'loot', 'stage ' + stage);
+    if (stage <= 4) assert.equal(state.coop.gauge, 0);
+    if (stage === 5) assert.ok(state.coop.gauge > 0);
+    if (stage === 10) assert.equal(state.coop.gauge, 100);
+    assert.equal(host.events.has('combo_started'), false);
+
     if (stage % 10 === 0) {
       assert.ok(state.players.every(p => p.lv === stage / 10 + 1));
       for (const socket of party) {
@@ -201,7 +225,16 @@ test('local raid rules support four players from 1-1 through 1-10 and into pract
   assert.equal(practice.enemies.length, 4);
   assert.equal(new Set(practice.enemies.map(enemy => enemy.monsterId)).size, 4);
   assert.ok(practice.enemies.every(enemy => enemy.hp === 400 && !enemy.boss));
-  assert.equal(Object.hasOwn(practice, 'coop'), false);
+  assert.equal(practice.coop.gauge, 100);
+  assert.equal(practice.coop.effect, null);
+  await host.input('combo_start', { attemptId: practice.attemptId, seq: 1 });
+  step();
+  assert.equal(host.events.get('game:snapshot').coop.gauge, 0);
+  assert.equal(host.events.get('game:snapshot').coop.effect.phase, 'guard');
+  assert.ok(host.events.get('combo_started').comboId);
+  for (let i = 0; i < 67; i++) step();
+  assert.equal(host.events.get('combo_resolved').success, true);
+  assert.equal(host.events.get('game:snapshot').coop.gauge, 0);
 });
 
 test('a disconnected player can rejoin a failed stage and retry with a new sequence', async t => {

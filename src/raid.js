@@ -1,7 +1,7 @@
 import { randomInt, randomUUID } from 'node:crypto';
 import { enemyAction } from './skeletons.js';
 import { queueUnitySkill, unitySkill } from './unity-skills.js';
-import { beginBoss, castBossSkill, center, clampPosition, distance, heroStats, isBossStage, mapSize, queueBasicAttack, beginPractice, resetStage, tick } from './combat.js';
+import { beginBoss, castBossSkill, center, clampPosition, distance, heroStats, isBossStage, mapSize, queueBasicAttack, beginPractice, hasComboParty, resetStage, startCombo, tick } from './combat.js';
 import { augmentOptions, classes, starterSkills } from './skills.js';
 
 const error = (code, message) => ({ ok: false, error: { code, message } });
@@ -196,6 +196,14 @@ export function createRaid(io, storage, { random = Math.random, reconnectMs = 30
   function snapshot(room) {
     const boss = room.boss;
     const players = [...room.members.values()].filter(p => !p.left);
+    const combo = room.combo;
+    const coop = {
+      gauge: hasComboParty(room) ? Math.floor(room.comboGauge ?? 0) : 0,
+      effect: combo ? {
+        comboId: combo.comboId, ownerId: combo.ownerId, elapsed: combo.elapsed, phase: combo.phase,
+        cx: combo.cx, cy: combo.cy, tx: combo.tx, ty: combo.ty,
+      } : null,
+    };
     const enemies = boss ? [boss, ...room.adds].map(enemy => ({
       id: enemy.id, monsterId: enemy.monsterId ?? room.stage, name: enemy.name,
       x: enemy.x, y: enemy.y, hp: Math.ceil(enemy.hp), maxHp: enemy.maxHp,
@@ -220,6 +228,7 @@ export function createRaid(io, storage, { random = Math.random, reconnectMs = 30
         enemies,
         mode: room.mode ?? 'CAMPAIGN',
         groundDrop: room.reward ? null : room.groundDrop,
+        coop,
         objects: [],
       });
     }
@@ -461,8 +470,11 @@ export function createRaid(io, storage, { random = Math.random, reconnectMs = 30
       const send = (event, data) => emit(room, event, data);
       p.cd[spec.id] = Math.max(0.1, (def?.cd ?? spec.cooldown) * (1 - (p.weapon?.cdr ?? 0) / 100));
       p.mp -= mana;
-      const flip = aimX < p.x;
-      const aim = Math.max(-0.35, Math.min(0.35, Math.atan2(aimY - p.y, Math.abs(aimX - p.x))));
+      const dx = aimX - p.x;
+      const dy = aimY - p.y;
+      const flip = dx < 0;
+      const cursorAngle = Math.atan2(dy, Math.abs(dx));
+      const aim = heroStats[p.classId].ranged ? cursorAngle : Math.max(-0.35, Math.min(0.35, cursorAngle));
       const target = { x: p.x + (flip ? -1 : 1) * 172 * Math.cos(aim), y: p.y + 172 * Math.sin(aim) };
       emit(room, 'fx:cast', { userId, skillId: spec.id, skillDefId: spec.id, slot, skillLevel: owned.skillLevel,
         isEvolved: owned.isEvolved, evolved: owned.isEvolved, aim, flip, x: p.x, y: p.y, aimX: target.x, aimY: target.y });
@@ -470,6 +482,12 @@ export function createRaid(io, storage, { random = Math.random, reconnectMs = 30
         castBossSkill(room, p, target, spec, owned.skillLevel, send, random);
       }
       prepareAugments(room);
+    }, true);
+
+    action('combo_start', (room, p) => {
+      const code = startCombo(room, p, randomUUID(), (event, payload) => emit(room, event, payload));
+      if (code === 'GAUGE') return error(code, '합동 게이지가 부족합니다.');
+      if (code) return error(code, '네 직업을 모두 얻고 탱커가 살아 있는 전투 중에 발동할 수 있습니다.');
     }, true);
 
     action('card:pick', async (room, p, { attemptId, index, slot }) => {

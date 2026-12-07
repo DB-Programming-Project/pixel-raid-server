@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { beginBoss, beginPractice, castBossSkill, damageBoss, damageEnemy, tick } from '../src/combat.js';
+import { beginBoss, beginPractice, castBossSkill, damageBoss, damageEnemy, startCombo, tick } from '../src/combat.js';
 import { classes } from '../src/skills.js';
 import { queueUnitySkill, skillTimings } from '../src/unity-skills.js';
 
@@ -125,6 +125,52 @@ test('slime attacks use the announced ground target and the lord alternates atta
   room.boss.nextAttack = room.boss.elapsed;
   advance(0.05);
   assert.equal(events.filter(event => event.type === 'boss:attack').at(-1).kind, 'slimeAcid');
+});
+
+test('four classes unlock the damage gauge and a manual combo consumes it once', () => {
+  const { room, events, advance, player, emit } = encounter();
+  room.stage = 10;
+  player.classId = 'swordsman';
+  const addMember = (userId, classId) => {
+    room.members.set(userId, { ...player, userId, classId, socketId: 'member-' + userId, buffs: {}, cd: {} });
+  };
+  addMember(2, 'tank');
+  addMember(3, 'mage');
+  Object.assign(room.boss, { hp: 5000, maxHp: 5000 });
+  const hit = damage => damageBoss(room, player, null, { damage, range: 100 }, emit, () => 0.5);
+  hit(100);
+  assert.equal(room.comboGauge, undefined);
+  addMember(4, 'archer');
+  assert.equal(startCombo(room, player, 'combo-1', emit), 'GAUGE');
+  hit(2500);
+  assert.equal(room.comboGauge, 100);
+  advance(0.5);
+  assert.equal(events.some(event => event.type === 'combo_started'), false);
+  assert.equal(startCombo(room, player, 'combo-1', emit), null);
+  assert.equal(startCombo(room, player, 'combo-2', emit), 'INVALID_STATE');
+  assert.equal(room.comboGauge, 0);
+  advance(3.35);
+  assert.equal(room.boss.hp, 1500);
+  assert.equal(room.comboGauge, 0);
+  assert.equal(events.filter(event => event.type === 'combo_resolved' && event.success).length, 1);
+});
+
+test('a downed weapon recipient revives as the reward chest appears', () => {
+  const { room, events, advance, player, emit } = encounter();
+  room.stage = 5;
+  const archer = { ...player, userId: 2, classId: 'archer', hp: 0, buffs: {}, cd: {} };
+  room.members.set(archer.userId, archer);
+  room.boss.hp = 1;
+  assert.equal(damageBoss(room, player, null, { damage: 10, range: 100 }, emit), true);
+  assert.equal(archer.hp, 0);
+  advance(1.5);
+  assert.equal(room.phase, 'loot');
+  assert.equal(archer.hp, 40);
+  assert.equal(player.hp, 100);
+  assert.deepEqual(events.filter(event => ['player:revived', 'chest:spawn'].includes(event.type)), [
+    { type: 'player:revived', userId: archer.userId, hp: 40 },
+    { type: 'chest:spawn', ...room.chest },
+  ]);
 });
 
 test('the second boss tier opens an augment window without spawning a standard chest', () => {
