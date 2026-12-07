@@ -8,7 +8,7 @@ npm start
 ~~~
 
 - REST 명세와 테스트 호출은 [Swagger UI](http://127.0.0.1:3000/api-docs/)에서 확인합니다. REST 주소는 `/api/v1`입니다.
-- 게임 서버는 같은 포트에서 `/api/rooms`와 Socket.IO를 제공합니다. 이 경로의 JWT는 아래 개발 B 절의 `userId`·`nickname` 계약을 따릅니다. Swagger 로그인은 `/api/v1`용 JWT를 발급합니다.
+- 게임 서버는 같은 포트에서 `/api/rooms`와 Socket.IO를 제공합니다. Unity는 REST 로그인 응답의 `accessToken`을 방 API의 Bearer 토큰과 Socket.IO 연결의 `auth.token`에 그대로 전달합니다.
 - `/health`는 프로세스 상태, `/ready`는 게임 저장소 상태, `/api/ready`는 REST API의 MySQL 준비 상태를 확인합니다. `DB_STORAGE=memory`는 게임 저장소를 메모리로 설정하며 REST는 MySQL을 사용합니다.
 - `npm test`는 자동 테스트를 실행합니다. REST의 MySQL 통합 테스트는 `npm run test:api`, 4인 브라우저 테스트는 개발 B 절의 명령으로 실행합니다.
 
@@ -91,7 +91,7 @@ Windows에서 `node scripts/test-online.mjs`를 실행하면 Edge의 브라우�
 
 ## 개발 A REST 서버
 
-서버 기능 정의서 V1.1의 개발자 A 범위입니다. Express에서 인증·방·보상·장비·증강·랭킹 API를 제공하고, MySQL에서 참가자와 진행 기록을 관리합니다.
+서버 기능 정의서 V1.1과 Unity 변경 확정본의 개발자 A 범위입니다. Express에서 인증·방·보상·장비·증강·랭킹 API를 제공하고, MySQL에서 참가자와 진행 기록을 관리합니다.
 
 ### 기존 DB에 연결
 
@@ -107,7 +107,9 @@ Windows에서 `node scripts/test-online.mjs`를 실행하면 Edge의 브라우�
 
 4. `npm run db:status`를 다시 실행하고 `npm start`로 서버를 시작합니다. `GET /api/ready`로 REST API의 DB 연결과 필수 변경 컬럼의 조회 가능 여부를 확인합니다.
 
-추가 SQL은 회원가입 정보, 종료 시각, 전투 결과의 재처리 방지 키, 보상 지급 버전을 저장합니다. 기존 계정과 마스터 데이터를 그대로 사용합니다. `test/schema-v1.sql`은 격리 테스트에서 사용하는 원본 스키마와 초기 데이터입니다.
+Unity 확정본용 SQL 005–007은 무기 바닥 상태, 자동 전환 결과, 해골 10종 이름을 반영합니다. 007은 대기 중인 궁극기 후보를 일반 스킬로 교체하고 기존 R 슬롯을 해제합니다. 이전 습득·지급 기록은 보존합니다.
+
+초기 SQL 001–004는 회원가입 정보, 종료 시각, 전투 결과의 재처리 방지 키, 보상 지급 버전을 저장합니다. 기존 계정과 마스터 데이터를 그대로 사용합니다. `test/schema-v1.sql`은 격리 테스트에서 사용하는 원본 스키마와 초기 데이터입니다.
 
 ### REST API
 
@@ -126,14 +128,22 @@ Windows에서 `node scripts/test-online.mjs`를 실행하면 Edge의 브라우�
 | GET | `/runs/:runId` | |
 | POST | `/runs/:runId/rewards/:rewardId/open` | `{}` |
 | POST | `/runs/:runId/inventory/:inventoryId/equip` | `{}` |
-| POST | `/runs/:runId/augments/:offerId/select` | `optionId`, 새 스킬은 `slot` |
+| POST | `/runs/:runId/augments/:offerId/select` | `optionId`, 일반 슬롯이 모두 찼을 때 교체할 `slot` |
 | GET | `/rankings` | `page`, `limit` 쿼리 옵션 |
 
 DB의 BIGINT 식별자와 `version`은 JSON 문자열입니다. 직업·아이템·스킬·스테이지 마스터 ID는 숫자입니다. 닉네임은 중복 가능하고 로그인 ID는 대소문자 구분 없이 고유합니다. JWT 유효 시간은 1시간입니다.
 
-팀 합의 전 적용한 규칙은 아래와 같습니다.
+### Unity 연동
 
-- 직업 상자는 미배정 참가자와 남은 직업에서 각각 균등 추첨합니다. 일반 상자는 단계별 희귀도 가중치로 무기를 뽑고 참가자 중 한 명에게 지급합니다. 장착하려면 소유자와 무기의 직업이 일치해야 합니다.
+- 로그인 응답의 `userId`와 JWT의 `sub`는 기존 문자열 ID입니다. 새로 발급하는 JWT에는 게임 서버가 요구하는 숫자 `userId`와 DB에 저장된 `nickname`도 포함됩니다. 변경 전 발급받은 토큰은 다시 로그인해 갱신합니다.
+- 게임 서버는 JavaScript의 양의 안전 정수 ID(최대 9,007,199,254,740,991)를 받습니다. 더 큰 ID는 REST 전용 토큰을 발급해 계정을 정확히 구분합니다. REST는 로그아웃 즉시 세션을 폐기합니다. 현재 게임 서버의 방 API와 소켓 연결은 서명과 만료를 검사하므로, 로그아웃한 토큰의 새 게임 접속도 만료까지 가능하며 즉시 폐기하려면 B 쪽 세션 검증 연동이 필요합니다.
+- WebGL 페이지의 정확한 출처(스킴, 호스트, 포트)를 `CLIENT_ORIGINS`에 등록하면 REST와 게임 서버 양쪽에서 허용합니다. REST 전용 출처는 `CORS_ORIGINS`로 추가할 수 있습니다.
+- REST 증강에서 일반 스킬을 처음 배울 때는 `slot`을 생략하면 빈 자리 순으로 `Q → E → C`를 채웁니다. 빈 자리가 있을 때 직접 지정하려면 다음 빈 자리와 일치해야 합니다. 세 자리가 모두 차면 교체할 키가 필요합니다. 직업당 일반 스킬 8종이 후보이며, 궁극기 지급 시점이 확정될 때까지 `R`은 비워 둡니다. 강화·진화에는 슬롯을 생략합니다.
+- 저장된 스킬의 첫째·둘째·셋째 일반 자리는 DB에서 각각 `Q/W/E`입니다. A의 응답·커밋 알림·개인 상태 조회에서는 각각 `Q/E/C`로 표시합니다. 기존 슬롯에 관한 DB 마이그레이션은 필요 없습니다. 실시간 `input:cast`와 카드 선택 이벤트의 키 처리는 개발 B 절의 계약을 따릅니다.
+
+#### 보상과 진행
+
+- 직업 상자는 미배정 참가자와 남은 직업에서 각각 균등 추첨합니다. 무기 상자는 생성 시 일반·희귀·영웅·전설 등급을 55/30/12/3%로 확정합니다. 60px 안에서 열면 파티 직업의 무기가 바닥에 남고, 그 직업이 50px 안에서 주워야 인벤토리에 들어갑니다. 받을 직업이 없으면 건너뜁니다.
 - 증강 후보는 개인별 최대 세 개입니다. 보유 스킬 Lv.2부터 진화 후보가 될 수 있습니다.
 - 인증된 사용자에게 완료·실패 레이드의 식별자, 결과, 최고 클리어 스테이지, 종료 시각을 제공합니다. 완료 우선, 최고 클리어 스테이지 내림차순, 종료 시각과 레이드 ID 오름차순입니다.
 
@@ -143,20 +153,27 @@ DB의 BIGINT 식별자와 `version`은 JSON 문자열입니다. 직업·아이�
 | --- | --- | --- |
 | [auth](src/services/auth.js) | `authService({ secret }).verifyToken(token)` | 서명·issuer·audience·만료·세션 폐기를 검사하고 `userId`, `nickname` 반환 |
 | [lobby](src/services/lobby.js) | `setReady`, `leave` | `runId`, 인증된 `actorId`, UUID `requestId`. 준비는 `ready` 추가 |
-| [progress](src/services/progress.js) | `start`, `advance`, `retry` | 방장·현재 상태 검사와 시도 생성. 진행·재도전은 `expectedStageId` 추가 |
+| [progress](src/services/progress.js) | `start`, `retry` | 방장·현재 상태 검사와 시도 생성. 재도전은 `expectedStageId` 추가 |
 | [progress](src/services/progress.js) | `commitStageClear`, `commitStageFailure` | `runId`, `attemptId`, `serverResultId`. 확정 결과를 저장하고 재전송 시 저장된 응답 반환 |
+| [rewards](src/services/rewards.js) | `claimReward` | `runId, rewardId, actorId, requestId`. 무기 개봉 시 서버가 산출한 `interaction: { attemptId, distancePx }` 필요 |
+| [weapon-drops](src/services/weapon-drops.js) | `pickupWeapon` | B의 `loot:pickup` 판정 후 동일 인자 전달. 중복 요청에도 인벤토리 1개만 생성 |
+| [progress](src/services/progress.js) | `advanceAfterReward({ runId, attemptId })` | B가 각성 연출 종료 또는 습득 2.5초 뒤 호출. `SKIPPED`는 즉시 호출. 1-10의 모든 증강 선택 뒤에는 `mode=PRACTICE` 반환 |
 | [state](src/services/state.js) | `loadPlayerState({ userId, runId })` | 공용 방 상태와 요청 계정의 인벤토리·스킬·증강·현재 보상 조회 |
 
-결과 ID는 같은 시도의 결과를 재전송하는 동안 유지합니다. `createApp({ auth, onCommitted })`의 콜백은 보상 개봉, 장착, 증강 선택에서 실제 변경이 커밋된 뒤 `{ action, runId, actorId, result }`를 받습니다. 게임 서버에서 이 저장 계약을 채택할 때는 `result`의 버전과 대상 ID로 방송을 구성하고, 개인 증강 후보는 해당 `playerId`에 전달합니다.
+무기 개봉 REST 경로는 `mountApi(app, { getRewardInteraction })`에서 서버 위치 조회 콜백을 받습니다. 인자는 `{ runId, actorId, rewardId, attemptId }`이며 서버 메모리에서 확인한 `{ attemptId, distancePx }`를 반환합니다. 연동 전에는 HTTP 409 `POSITION_REQUIRED`입니다. 클라이언트가 보낸 좌표나 거리는 허용하지 않습니다. 자동 진행을 너무 일찍 호출하면 `ADVANCE_DELAY`가 반환됩니다. B는 남은 시간 뒤 같은 시도 ID로 재호출할 수 있습니다.
+
+1-10 이후에는 캠페인 기록을 완료 처리하고 마지막 스테이지를 10으로 보존합니다. 연습장 전투에는 DB 시도·상자·레벨 보상을 생성하지 않습니다. 4마리 출현·재생성, 1.5초 타이머, HP·피해와 스냅샷은 B의 메모리 상태입니다.
+
+결과 ID는 같은 시도의 결과를 재전송하는 동안 유지합니다. `mountApi(app, { auth, onCommitted })`의 콜백은 보상 개봉, 장착, 증강 선택에서 실제 변경이 커밋된 뒤 `{ action, runId, actorId, result }`를 받습니다. 게임 서버에서 이 저장 계약을 채택할 때는 `result`의 버전과 대상 ID로 방송을 구성하고, 개인 증강 후보는 해당 `playerId`에 전달합니다.
 
 ### EC2와 WebGL
 
 - EC2에 시스템용 Node.js 24와 서비스 계정을 준비하고 [systemd 유닛](deploy/pixel-raid.service)을 설치합니다. DB와 JWT 환경변수는 `/etc/pixel-raid/api.env`에 저장합니다. [배포 스크립트](deploy/release.sh)는 새 릴리스를 시작한 뒤 `/api/ready`를 확인하며, 실패 시 이전 릴리스로 되돌립니다.
 - [Nginx 예제](deploy/nginx-api.conf.example)에 API 도메인과 인증서를 지정합니다. EC2의 HTTPS 포트에서 API를 제공하고 앱은 루프백에 바인딩합니다. RDS는 비공개로 두고 MySQL 포트를 EC2 보안 그룹에서만 허용합니다. [AWS EC2–RDS 연결 가이드](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/USER_VPC.Scenarios.html)
 - RDS에 직접 연결할 때 `DB_HOST`에 RDS 엔드포인트, `DB_CA_FILE`에 AWS CA 번들 경로를 지정합니다. 서비스 계정에 [예제 SQL](deploy/rds-grants.sql.example)의 권한을 부여하고 마이그레이션은 별도 관리자 계정으로 실행합니다. MySQL 8.0.16~8.0.21에서 공유 읽기 잠금을 쓰려면 해당 DB에 `LOCK TABLES` 권한도 필요합니다. [RDS 인증서](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/UsingWithRDS.SSL.html), [MySQL 잠금 읽기](https://dev.mysql.com/doc/refman/8.0/en/innodb-locking-reads.html)
-- `deploy/upload-webgl.sh BUILD_DIR s3://BUCKET/RELEASE`로 빌드를 올립니다. 스크립트는 압축된 자산의 `Content-Encoding`과 원본 형식의 `Content-Type`을 설정합니다. CloudFront에서 S3를 읽도록 설정하고 WebGL 페이지의 HTTPS 출처를 `CORS_ORIGINS`에 쉼표로 구분해 지정합니다. [CloudFront 비공개 S3 원본 설정](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/private-content-restricting-access-to-s3.html)
+- `deploy/upload-webgl.sh BUILD_DIR s3://BUCKET/RELEASE`로 빌드를 올립니다. 스크립트는 압축된 자산의 `Content-Encoding`과 원본 형식의 `Content-Type`을 설정합니다. CloudFront에서 S3를 읽도록 설정하고 WebGL 페이지의 HTTPS 출처를 `CLIENT_ORIGINS`에 쉼표로 구분해 지정합니다. [CloudFront 비공개 S3 원본 설정](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/private-content-restricting-access-to-s3.html)
 - 운영 점검은 HTTPS `/api/ready`, WebGL 출처에서 API 호출, `journalctl -u pixel-raid` 순으로 진행합니다. RDS 자동 백업을 활성화하고 변경 전 스냅샷을 보관합니다. 별도 RDS 인스턴스로 복원한 뒤 `db:status`, 로그인, 기존 방·보상 조회로 복구를 검증합니다. [RDS 시점 복구](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/USER_PIT.html)
 
 ### 테스트
 
-`npm run test:api`에는 PATH의 `mysqld`, `mysql`, `mysqladmin`이 필요합니다. 테스트 종료 시 삭제되는 MySQL 인스턴스에서 원본 마스터를 넣고 SQL 변경을 적용한 다음, 제한된 권한의 계정으로 HTTP와 저장 함수를 호출합니다. 동시 참가·상자 개봉, 인증과 권한 검증, 전투 결과 재처리, 장착·증강, 실패·재도전, 250스테이지 완료와 Lv.26을 검증합니다.
+`npm run test:api`에는 PATH의 `mysqld`, `mysql`, `mysqladmin`이 필요합니다. 테스트 종료 시 삭제되는 MySQL 인스턴스에서 원본 마스터를 넣고 SQL 변경을 적용한 다음, 제한된 권한의 계정으로 HTTP와 저장 함수를 호출합니다. 동시 참가·상자 개봉, 인증과 권한 검증, 전투 결과 재처리, 장착·증강, 실패·재도전, 1-10 완료와 무보상 연습장 전환을 검증합니다.

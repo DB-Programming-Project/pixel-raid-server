@@ -26,7 +26,7 @@ function errors(...statuses) {
 const id = schemaRef('Id');
 const version = { type: 'string', pattern: '^[0-9]+$', example: '2' };
 const classId = { type: 'integer', nullable: true, example: null };
-const slot = { type: 'string', enum: ['Q', 'W', 'E', 'R', null], nullable: true, example: 'Q' };
+const slot = { type: 'string', enum: ['Q', 'E', 'C', null], nullable: true, example: 'Q' };
 const stageId = { type: 'integer', minimum: 1, maximum: 250, example: 1 };
 const roomCode = { type: 'string', pattern: '^[A-Za-z0-9]{6,12}$', example: 'AB12CD' };
 const level = { type: 'integer', minimum: 1, maximum: 26, example: 1 };
@@ -81,7 +81,7 @@ export default {
         responses: {
           200: response('JWT 발급', object({
             userId: id,
-            accessToken: { type: 'string', description: 'Authorize에 입력할 JWT' },
+            accessToken: { type: 'string', description: 'REST Bearer 및 Socket.IO auth.token에 전달할 JWT. 숫자로 안전하게 표현 가능한 ID에는 게임용 userId와 nickname도 포함합니다.' },
             expiresAt: dateTime,
           })),
           ...errors(400, 401, 429),
@@ -152,11 +152,13 @@ export default {
         parameters: [runId, pathId('rewardId', '보상 ID'), idempotencyKey],
         requestBody: emptyBody,
         responses: {
-          200: response('확정된 지급 결과', object({
+          200: response('직업 지급 또는 무기 드랍 상태', object({
             rewardId: id,
             kind: { type: 'string', enum: ['CLASS', 'ITEM'] },
-            status: { type: 'string', enum: ['CLAIMED'] },
-            recipientId: id,
+            status: { type: 'string', enum: ['CLAIMED', 'DROPPED', 'SKIPPED'] },
+            recipientId: { type: 'string', nullable: true },
+            rarity: { type: 'string', enum: ['COMMON', 'RARE', 'EPIC', 'LEGENDARY', null], nullable: true },
+            weaponClassId: classId,
             classId,
             itemId: { type: 'integer', nullable: true },
             inventoryId: { type: 'string', nullable: true },
@@ -183,7 +185,7 @@ export default {
       post: {
         tags: ['보상과 성장'],
         summary: '개인 증강 선택',
-        description: '새 스킬을 배울 때 일반 스킬은 Q·W·E, 궁극기는 R을 지정합니다. 강화와 진화는 슬롯을 생략하거나 null을 전달합니다.',
+        description: '일반 스킬은 빈 Q, E, C 순서로 배치합니다. 궁극기 R은 지급 시점 확정까지 비워 둡니다. 일반 슬롯이 모두 차면 교체할 슬롯을 지정합니다. 강화와 진화는 슬롯을 생략하거나 null을 전달합니다.',
         operationId: 'selectAugment',
         parameters: [runId, pathId('offerId', '증강 제안 ID'), idempotencyKey],
         requestBody: requestBody(object({ optionId: id, slot }, ['optionId'])),
@@ -233,6 +235,7 @@ export default {
       Run: object({
         runId: id, hostUserId: id, roomCode,
         status: { type: 'string', enum: ['LOBBY', 'READY', 'COMBAT', 'REWARD', 'FAILED', 'COMPLETED', 'ABANDONED'] },
+        mode: { type: 'string', enum: ['CAMPAIGN', 'PRACTICE'] },
         currentStageId: stageId,
         tier: { type: 'integer', minimum: 1, maximum: 25 },
         stageNo: { type: 'integer', minimum: 1, maximum: 10 },

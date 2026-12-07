@@ -1,12 +1,15 @@
 import { transaction, query, one } from '../db/store.js';
 import { runById, member } from './commands.js';
 import { valid } from '../errors.js';
+import { readReward, rewardView } from './weapon-drops.js';
+import { unitySkill } from './skill-slots.js';
 
 async function publicState(db, run) {
   const players = await query(db, `SELECT id, user_id AS userId, seat_no AS seatNo, class_id AS classId, level, is_ready AS isReady
     FROM run_players WHERE run_id=? ORDER BY seat_no`, [run.id]);
   const stage = await one(db, 'SELECT tier, stage_no AS stageNo FROM stages WHERE id=?', [run.current_stage_id]);
   return { runId: run.id, hostUserId: run.host_user_id, roomCode: run.room_code, status: run.status,
+    mode: run.status === 'COMPLETED' && run.current_stage_id === 10 ? 'PRACTICE' : 'CAMPAIGN',
     currentStageId: run.current_stage_id, ...stage, version: run.version,
     players: players.map(p => ({ ...p, isReady: Boolean(p.isReady) })) };
 }
@@ -24,24 +27,26 @@ function loadPlayerState({ userId, runId }) {
   return transaction(async db => {
     const run = await runById(db, runId);
     const actor = await member(db, runId, userId);
-    const attempt = await one(db, `SELECT id AS attemptId, attempt_no AS attemptNo, status
+    const room = await publicState(db, run);
+    // 연습장 전투는 메모리에서 진행하므로 마지막 보스의 시도·보상을 활성 상태로 돌려주지 않는다.
+    const attempt = room.mode === 'PRACTICE' ? null : await one(db, `SELECT id AS attemptId, attempt_no AS attemptNo, status
       FROM stage_attempts WHERE run_id=? AND stage_id=? ORDER BY attempt_no DESC LIMIT 1`, [runId, run.current_stage_id]);
     const inventory = await query(db, `SELECT id,item_id AS itemId, is_equipped AS isEquipped, source_reward_id AS sourceRewardId
       FROM inventory WHERE owner_id=? ORDER BY id`, [actor.id]);
     const skills = await query(db, `SELECT skill_id AS skillId, slot, skill_level AS skillLevel, is_evolved AS isEvolved
-      FROM player_skills WHERE run_player_id=? ORDER BY skill_id`, [actor.id]);
-    const rewards = await query(db, `SELECT id AS rewardId,kind,status,recipient_id AS recipientId,class_id AS classId,item_id AS itemId
-      FROM rewards WHERE attempt_id=?`, [attempt?.attemptId ?? null]);
+      FROM player_skills p JOIN skills s ON s.id=p.skill_id WHERE p.run_player_id=? AND s.kind<>'ult' ORDER BY skill_id`, [actor.id]);
+    const chest = await one(db, 'SELECT id FROM rewards WHERE attempt_id=?', [attempt?.attemptId ?? null]);
+    const rewards = chest ? [rewardView(await readReward(db, runId, chest.id))] : [];
     const offer = await one(db, 'SELECT id AS offerId,status FROM augment_offers WHERE run_player_id=? AND attempt_id=?',
       [actor.id, attempt?.attemptId ?? null]);
     if (offer) {
       const options = await query(db, `SELECT o.id,o.kind,o.skill_id AS skillId,s.kind AS skillKind,o.option_no AS optionNo,
-        o.is_selected AS isSelected FROM augment_options o JOIN skills s ON s.id=o.skill_id WHERE o.offer_id=? ORDER BY o.option_no`, [offer.offerId]);
+        o.is_selected AS isSelected FROM augment_options o JOIN skills s ON s.id=o.skill_id WHERE o.offer_id=? AND s.kind<>'ult' ORDER BY o.option_no`, [offer.offerId]);
       offer.options = options.map(o => ({ ...o, isSelected: Boolean(o.isSelected) }));
     }
-    return { ...await publicState(db, run), attempt: attempt ?? null, rewards, playerId: actor.id,
+    return { ...room, attempt: attempt ?? null, rewards, playerId: actor.id,
       inventory: inventory.map(i => ({ ...i, isEquipped: Boolean(i.isEquipped) })),
-      skills: skills.map(s => ({ ...s, isEvolved: Boolean(s.isEvolved) })), offers: offer ? [offer] : [] };
+      skills: skills.map(s => unitySkill({ ...s, isEvolved: Boolean(s.isEvolved) })), offers: offer ? [offer] : [] };
   }, { snapshot: true });
 }
 

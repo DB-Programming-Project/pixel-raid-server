@@ -1,58 +1,34 @@
 import { randomInt } from 'node:crypto';
-import { query, one, insert } from '../db/store.js';
+import { query, one } from '../db/store.js';
 import { runCommand, bump, state } from './commands.js';
 import { id, ensure } from '../errors.js';
+import { openWeapon, readReward, rewardView } from './weapon-drops.js';
 
 function pick(rows) {
   state(rows.length > 0, 'NO_ELIGIBLE_PLAYER');
   return rows[randomInt(rows.length)];
 }
 
-async function drawItem(db, tier) {
-  const weights = await one(db, 'SELECT * FROM loot_weights WHERE tier=?', [tier]);
-  state(weights, 'LOOT_UNAVAILABLE');
-  const rarities = ['COMMON', 'RARE', 'EPIC', 'LEGENDARY'];
-  const weighted = rarities.map(rarity => ({ rarity, weight: weights[rarity.toLowerCase() + '_weight'] }));
-  let draw = randomInt(weighted.reduce((sum, entry) => sum + entry.weight, 0));
-  const selected = weighted.find(entry => {
-    draw -= entry.weight;
-    return draw < 0;
-  });
-  const items = await query(db, 'SELECT id FROM items WHERE rarity=?', [selected.rarity]);
-  state(items.length > 0, 'LOOT_UNAVAILABLE');
-  return pick(items).id;
-}
-
 function claimReward(args) {
   const rewardId = id(args.rewardId);
   return runCommand(args, 'claimReward', [rewardId], async (db, run, actor) => {
-    const reward = await one(db, `SELECT r.*, a.stage_id, a.status AS attempt_status, s.tier FROM rewards r
-      JOIN stage_attempts a ON a.id=r.attempt_id JOIN stages s ON s.id=a.stage_id
-      WHERE r.id=? AND r.run_id=? FOR UPDATE OF r`, [rewardId, run.id]);
-    ensure(reward, 404, 'REWARD_NOT_FOUND', '상자를 찾을 수 없습니다.');
-    if (reward.status === 'CLAIMED') {
-      const item = await one(db, 'SELECT id FROM inventory WHERE source_reward_id=?', [rewardId]);
-      return { rewardId, kind: reward.kind, status: 'CLAIMED', recipientId: reward.recipient_id,
-        classId: reward.class_id, itemId: reward.item_id, inventoryId: item?.id ?? null, version: reward.claimed_version ?? run.version };
-    }
+    const reward = await readReward(db, run.id, rewardId);
+    const view = rewardView(reward);
+    if (view.status !== 'PENDING') return { ...view, version: reward.claimed_version ?? reward.drop_open_version ?? run.version };
     state(run.status === 'REWARD' && run.current_stage_id === reward.stage_id && reward.attempt_status === 'CLEARED');
-    const players = await query(db, 'SELECT id,class_id FROM run_players WHERE run_id=? ORDER BY seat_no FOR UPDATE', [run.id]);
-    let recipientId, classId = null, itemId = null, inventoryId = null;
-    if (reward.kind === 'CLASS') {
-      recipientId = pick(players.filter(p => p.class_id === null)).id;
-      const classes = await query(db, 'SELECT id FROM classes');
-      classId = pick(classes.filter(c => players.every(p => p.class_id !== c.id))).id;
-      await query(db, 'UPDATE run_players SET class_id=? WHERE id=?', [classId, recipientId]);
-    } else {
-      itemId = await drawItem(db, reward.tier);
-      recipientId = pick(players).id;
-      inventoryId = await insert(db, 'INSERT INTO inventory (run_id,owner_id,item_id,source_reward_id) VALUES (?,?,?,?)',
-        [run.id, recipientId, itemId, rewardId]);
+    if (reward.kind === 'ITEM') {
+      const interaction = args.interaction ?? await args.getInteraction?.({ runId: run.id, actorId: actor.user_id, rewardId, attemptId: reward.attempt_id });
+      return openWeapon(db, run, actor, reward, interaction);
     }
+    const players = await query(db, 'SELECT id,class_id FROM run_players WHERE run_id=? ORDER BY seat_no FOR UPDATE', [run.id]);
+    const recipientId = pick(players.filter(p => p.class_id === null)).id;
+    const classes = await query(db, 'SELECT id FROM classes');
+    const classId = pick(classes.filter(c => players.every(p => p.class_id !== c.id))).id;
+    await query(db, 'UPDATE run_players SET class_id=? WHERE id=?', [classId, recipientId]);
     const version = await bump(db, run);
-    await query(db, `UPDATE rewards SET status='CLAIMED',recipient_id=?,class_id=?,item_id=?,opened_by_id=?,
-      claimed_version=?,claimed_at=UTC_TIMESTAMP(3) WHERE id=?`, [recipientId, classId, itemId, actor.id, version, rewardId]);
-    return { rewardId, kind: reward.kind, status: 'CLAIMED', recipientId, classId, itemId, inventoryId, version };
+    await query(db, `UPDATE rewards SET status='CLAIMED',recipient_id=?,class_id=?,opened_by_id=?,
+      claimed_version=?,claimed_at=UTC_TIMESTAMP(3) WHERE id=?`, [recipientId, classId, actor.id, version, rewardId]);
+    return { ...view, status: 'CLAIMED', recipientId, classId, version };
   });
 }
 

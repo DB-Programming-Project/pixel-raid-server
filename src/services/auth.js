@@ -34,14 +34,19 @@ function authService({ secret, issuer = 'pixel-raid', audience = 'pixel-raid-cli
 
   async function login({ loginId, password }) {
     credentials(loginId, password, 1);
-    const user = await transaction(db => one(db, 'SELECT id, password_hash FROM users WHERE login_id=?', [loginId]));
+    const user = await transaction(db => one(db, 'SELECT id, nickname, password_hash FROM users WHERE login_id=?', [loginId]));
     const storedHash = user?.password_hash;
     const hasHash = typeof storedHash === 'string' && /^[0-9a-f]{32}\.[0-9a-f]{128}$/.test(storedHash);
     const [salt, stored] = (hasHash ? storedHash : dummyHash).split('.');
     const hash = await derive(password, salt, 64);
     const matches = timingSafeEqual(hash, Buffer.from(stored, 'hex'));
     ensure(hasHash && matches, 401, 'UNAUTHORIZED', '로그인 정보를 확인해 주세요.');
-    const accessToken = jwt.sign({}, secret, { algorithm: 'HS256', subject: user.id, jwtid: randomUUID(),
+    // 소켓은 숫자 ID를 요구한다. BIGINT를 반올림해 다른 계정으로 접속하는 일을 막는다.
+    const gameUserId = Number(user.id);
+    const gameClaims = Number.isSafeInteger(gameUserId) && gameUserId > 0
+      ? { userId: gameUserId, nickname: user.nickname }
+      : {};
+    const accessToken = jwt.sign(gameClaims, secret, { algorithm: 'HS256', subject: user.id, jwtid: randomUUID(),
       issuer, audience, expiresIn: '1h' });
     const expiresAt = new Date(jwt.decode(accessToken).exp * 1000);
     await transaction(db => query(db, 'INSERT INTO auth_sessions (user_id,token_hash,expires_at) VALUES (?,?,?)',

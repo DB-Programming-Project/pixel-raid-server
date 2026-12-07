@@ -1,6 +1,7 @@
 import { transaction, query, one, insert } from '../db/store.js';
 import { ensure, valid, id } from '../errors.js';
 import { runById, runCommand, bump, state } from './commands.js';
+import { rollRarity } from './weapon-drops.js';
 import { createOffers } from './augments.js';
 
 function host(run, actor) {
@@ -8,6 +9,7 @@ function host(run, actor) {
 }
 
 async function beginAttempt(db, run, stageId) {
+  state(stageId <= 10, 'STAGE_NOT_ACTIVE');
   const stage = await one(db, 'SELECT publish_status FROM stages WHERE id=? FOR SHARE', [stageId]);
   state(stage?.publish_status === 'ACTIVE', 'STAGE_NOT_ACTIVE');
   const row = await one(db, 'SELECT COALESCE(MAX(attempt_no),0)+1 AS nextNo FROM stage_attempts WHERE run_id=? AND stage_id=?',
@@ -38,20 +40,33 @@ function retry(args) {
   });
 }
 
-function advance(args) {
-  return runCommand(args, 'advance', [args.expectedStageId], async (db, run, actor) => {
-    host(run, actor);
-    state(run.current_stage_id === args.expectedStageId, 'STALE_STAGE');
-    state(run.status === 'REWARD');
+// B가 연출/습득 후 타이머를 마치면 호출한다. attemptId가 다음 스테이지로 두 번 넘어가는 것을 막는다.
+function advanceAfterReward({ runId, attemptId }) {
+  id(attemptId);
+  return transaction(async db => {
+    const run = await runById(db, runId, true);
+    const attempt = await one(db, 'SELECT * FROM stage_attempts WHERE id=? AND run_id=?', [attemptId, runId]);
+    state(attempt?.status === 'CLEARED', 'STALE_STAGE');
+    if (attempt.advance_body) return attempt.advance_body;
+    state(run.current_stage_id === attempt.stage_id && run.status === 'REWARD', 'STALE_STAGE');
     const pending = await one(db, `SELECT
-      EXISTS(SELECT 1 FROM rewards WHERE run_id=? AND status='PENDING') OR
-      EXISTS(SELECT 1 FROM augment_offers WHERE run_id=? AND status='PENDING') AS pending`, [run.id, run.id]);
+      EXISTS(SELECT 1 FROM rewards WHERE attempt_id=? AND status='PENDING'
+        AND (drop_open_version IS NULL OR ground_item_id IS NOT NULL)) OR
+      EXISTS(SELECT 1 FROM augment_offers WHERE attempt_id=? AND status='PENDING') AS pending`, [attemptId, attemptId]);
     state(Number(pending.pending) === 0, 'REWARD_PENDING');
-    if (run.current_stage_id === 250) {
-      await query(db, 'UPDATE runs SET ended_at=UTC_TIMESTAMP(3) WHERE id=?', [run.id]);
-      return { status: 'COMPLETED', stageId: 250, attemptId: null, version: await bump(db, run, 'COMPLETED') };
+    // 연출 종료는 실시간 서버가 안다. 저장소에서도 지급 즉시 전투가 넘어가는 경합을 막는다.
+    const early = await one(db, `SELECT id FROM rewards WHERE attempt_id=? AND status='CLAIMED'
+      AND claimed_at > UTC_TIMESTAMP(3) - INTERVAL 2500000 MICROSECOND`, [attemptId]);
+    state(!early, 'ADVANCE_DELAY');
+    let next;
+    if (attempt.stage_id === 10) {
+      await query(db, 'UPDATE runs SET ended_at=UTC_TIMESTAMP(3) WHERE id=?', [runId]);
+      next = { status: 'COMPLETED', mode: 'PRACTICE', stageId: 10, attemptId: null, version: await bump(db, run, 'COMPLETED') };
+    } else {
+      next = await beginAttempt(db, run, attempt.stage_id + 1);
     }
-    return beginAttempt(db, run, run.current_stage_id + 1);
+    await query(db, 'UPDATE stage_attempts SET advance_body=? WHERE id=?', [JSON.stringify(next), attemptId]);
+    return next;
   });
 }
 
@@ -71,13 +86,16 @@ async function recordResult({ runId, attemptId, serverResultId }, cleared) {
     state(run.status === 'COMBAT' && attempt.status === 'ACTIVE' && attempt.stage_id === run.current_stage_id);
     const result = { status: cleared ? 'REWARD' : 'FAILED', stageId: attempt.stage_id, attemptId, rewards: [], offers: [], levelUps: [] };
     if (cleared) {
+      state(attempt.stage_id <= 10, 'STAGE_NOT_ACTIVE');
       const stage = await one(db, 'SELECT reward_type FROM stages WHERE id=?', [attempt.stage_id]);
       if (stage.reward_type === 'AUGMENT') {
         await query(db, 'UPDATE run_players SET level=level+1 WHERE run_id=?', [runId]);
         Object.assign(result, await createOffers(db, runId, attemptId));
       } else {
-        const rewardId = await insert(db, 'INSERT INTO rewards (run_id,attempt_id,kind) VALUES (?,?,?)', [runId, attemptId, stage.reward_type]);
-        result.rewards.push({ rewardId, kind: stage.reward_type, status: 'PENDING' });
+        const rarity = stage.reward_type === 'ITEM' ? rollRarity() : null;
+        const rewardId = await insert(db, 'INSERT INTO rewards (run_id,attempt_id,kind,drop_rarity) VALUES (?,?,?,?)',
+          [runId, attemptId, stage.reward_type, rarity]);
+        result.rewards.push({ rewardId, kind: stage.reward_type, status: 'PENDING', rarity });
       }
     } else {
       await query(db, 'UPDATE runs SET ended_at=UTC_TIMESTAMP(3) WHERE id=?', [runId]);
@@ -92,4 +110,4 @@ async function recordResult({ runId, attemptId, serverResultId }, cleared) {
 const commitStageClear = args => recordResult(args, true);
 const commitStageFailure = args => recordResult(args, false);
 
-export { start, retry, advance, commitStageClear, commitStageFailure };
+export { start, retry, advanceAfterReward, commitStageClear, commitStageFailure };

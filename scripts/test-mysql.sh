@@ -35,4 +35,4 @@ for migration in sql/*.sql; do "${client[@]}" raid_test < "$migration"; done
 sed 's/the_last_raid/raid_test/g' deploy/rds-grants.sql.example | "${client[@]}"
 "${client[@]}" raid_test -e 'ALTER TABLE users AUTO_INCREMENT=9007199254740992; ALTER TABLE runs AUTO_INCREMENT=9007199254740992'
 DB_SOCKET="$socket" DB_NAME=raid_test DB_USER=raid_api DB_PASSWORD='' DB_CA_FILE='' DB_SSL_CA='' \
-  CORS_ORIGINS=https://raid.example NODE_ENV=test node --test test/api.test.js
+  CORS_ORIGINS=https://raid.example CLIENT_ORIGINS=https://unity.example NODE_ENV=test node --test test/api.test.js
