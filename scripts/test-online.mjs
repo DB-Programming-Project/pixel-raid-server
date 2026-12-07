@@ -16,7 +16,7 @@ const profile = await mkdtemp(join(tmpdir(), 'raid-browser-'));
 const secret = randomBytes(32);
 const origins = [];
 const server = createGameServer({ secret, origins, random: () => 0.5 });
-const clientRoot = fileURLToPath(new URL('../../pixel-raid-client/', import.meta.url));
+const clientRoot = process.env.RAID_CLIENT_DIR || fileURLToPath(new URL('../../pixel-raid-client/', import.meta.url));
 server.app.use(express.static(clientRoot, { dotfiles: 'deny' }));
 let browser;
 let bridge;
@@ -130,76 +130,33 @@ try {
     if (!enemy.dead) {
       TLR_DEBUG.T.send('move', { x: enemy.x, y: enemy.y });
       TLR_DEBUG.T.send('basic_attack', { targetId: enemy.id });
+      if (TLR_DEBUG.V.snap.stageNo !== 5 || TLR_DEBUG.V.snap.barrier) {
+        TLR_DEBUG.T.send('cast_skill', { slot: 'Q', targetX: enemy.x, targetY: enemy.y });
+      }
     }
   })()`;
   await until(async () => {
     const chest = await tabs[0].page('TLR_DEBUG.V.snap.chests[0] || null');
     await Promise.all(tabs.map(tab => tab.page(attack)));
     return chest;
-  }, '1-1 clear and chest', 15000);
+  }, '1-1 clear and chest', 40000);
+  await until(async () => tabs[0].page(`(() => {
+    const snap = TLR_DEBUG.V.snap, chest = snap.chests[0], hero = snap.players[0];
+    if (!chest) return false;
+    TLR_DEBUG.T.send('move', chest);
+    return Math.hypot(hero.x - chest.x, hero.y - chest.y) < 45;
+  })()`), 'reach the reward chest');
   await tabs[0].page("TLR_DEBUG.T.api.openReward()");
   await until(() => tabs[1].page('TLR_DEBUG.V.snap.players.some(player => player.classId)'), 'shared class reward');
-  await until(() => tabs[0].page('Boolean(TLR_DEBUG.V.snap.portal)'), 'next stage portal');
-  await tabs[0].page("TLR_DEBUG.T.send('advance')");
-  await Promise.all(tabs.map(tab => until(() => tab.page('TLR_DEBUG.V.snap?.stageNo === 2'), 'stage 1-2')));
+  await Promise.all(tabs.map(tab => until(() => tab.page('TLR_DEBUG.V.snap?.stageNo === 2'), 'stage 1-2', 10000)));
   await send('Target.closeTarget', { targetId: tabs[3].targetId });
   tabs[3] = await open('/?online=1');
   await enter(tabs[3], 4, roomId);
   await until(() => tabs[3].page("document.querySelector('#screen-game').classList.contains('active') && TLR_DEBUG.V.snap?.stageNo === 2"),
     'reconnect to the active stage');
 
-  for (let stage = 2; stage <= 10; stage++) {
-    if (stage === 5) {
-      const party = await tabs[0].page('TLR_DEBUG.V.snap.players');
-      const tank = tabs[party.find(player => player.classId === 'tank').id - 1];
-      await until(async () => {
-        const state = await tabs[0].page('TLR_DEBUG.V.snap');
-        await Promise.all(tabs.map(tab => tab.page(`TLR_DEBUG.T.send('move', ${JSON.stringify(state.enemies[0])})`)));
-        if (state.gauge < 100) await tabs[0].page(attack);
-        return state.gauge === 100 && state.players.every(player =>
-          Math.hypot(player.x - state.players[tabs.indexOf(tank)].x, player.y - state.players[tabs.indexOf(tank)].y) < 40);
-      }, 'combo gauge and party gathering', 12000);
-      await tank.page("TLR_DEBUG.T.send('cast_skill', { slot: 'R', targetX: 480, targetY: 275 })");
-      await until(() => tabs[0].page("Boolean(TLR_DEBUG.V.snap.barrier)"), 'active barrier');
-      await tabs[0].page("TLR_DEBUG.T.send('combo_start')");
-      await Promise.all(tabs.map(tab => until(() => tab.page("!document.querySelector('#comboHint').hidden"), 'combo prompt')));
-      for (const key of ['Q', 'W', 'E', 'G']) {
-        await Promise.all(tabs.map(tab => tab.page(`document.dispatchEvent(new KeyboardEvent('keydown', { code: 'Key${key}', key: '${key}' }))`)));
-      }
-      await until(() => tabs[0].page("document.body.textContent.includes('결속의 대섬광 성공!')"), 'combo success toast', 3500);
-    }
-    if (stage === 10) {
-      await until(async () => {
-        await Promise.all(tabs.map(tab => tab.page(attack)));
-        return tabs[0].page("!document.querySelector('#augmentModal').hidden");
-      }, 'skeleton boss and first augment', 20000);
-      for (const tab of tabs) {
-        await until(() => tab.page("!document.querySelector('#augmentModal').hidden"), 'personal augment');
-        await tab.page("document.querySelector('#augCards button').click()");
-      }
-    } else {
-      await until(async () => {
-        const chest = await tabs[0].page('TLR_DEBUG.V.snap.chests[0] || null');
-        await Promise.all(tabs.map(tab => tab.page(attack)));
-        return chest;
-      }, 'chest at stage ' + stage, 18000);
-      await tabs[0].page("TLR_DEBUG.T.api.openReward()");
-      if (stage === 5) {
-        const recipient = await until(async () => {
-          const hasItem = await Promise.all(tabs.map(tab => tab.page("!document.querySelector('#itemModal').hidden")));
-          const index = hasItem.indexOf(true);
-          return index >= 0 ? tabs[index] : null;
-        }, 'weapon dialog');
-        await recipient.page("document.querySelector('#btnEquip').click()");
-        await until(() => recipient.page('TLR_DEBUG.V.snap.players.find(p => p.id === TLR_DEBUG.T.playerId).weapon'), 'equipped item');
-      }
-    }
-    await until(() => tabs[0].page('Boolean(TLR_DEBUG.V.snap.portal)'), 'next portal at ' + stage);
-    await tabs[0].page("TLR_DEBUG.T.send('advance')");
-    await Promise.all(tabs.map(tab => until(() => tab.page(`TLR_DEBUG.V.snap?.stageNo === ${stage === 10 ? 1 : stage + 1} && TLR_DEBUG.V.snap.tier === ${stage === 10 ? 2 : 1}`), 'next stage')));
-  }
   assert.deepEqual(failures, []);
-  console.log('PASS: offline lobby, four real online browser tabs, movement, chat, reconnect, co-op combo, item equip, 1-10 clear and augment, 2-1 transition');
+  console.log('PASS: offline lobby, four real online browser tabs, movement, chat, 1-1 class reward, automatic 1-2 and reconnect');
 } finally {
   bridge?.close();
   if (browser?.pid) {

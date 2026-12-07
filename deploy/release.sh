@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # 새 릴리스의 의존성 설치 후 심볼릭 링크를 전환하고, 준비 검사 실패 시 이전 릴리스를 복원한다.
 set -euo pipefail
+node -e 'if (Number(process.versions.node.split(".")[0]) < 24) process.exit(1)' ||
+  { echo 'Node.js 24 이상을 설치하세요.' >&2; exit 1; }
 source_dir=$(cd "$(dirname "$0")/.." && pwd)
 root=/opt/pixel-raid
 install -d "$root/releases"

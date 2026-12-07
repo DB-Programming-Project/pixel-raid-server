@@ -1,17 +1,18 @@
 import { transaction, query, one, insert } from '../db/store.js';
-import { ensure, valid, id } from '../errors.js';
+import { ApiError, ensure, valid, id } from '../errors.js';
 import { runById, runCommand, bump, state } from './commands.js';
 import { rollRarity } from './weapon-drops.js';
 import { createOffers } from './augments.js';
+import { classRewardDelayMs, weaponRewardDelayMs, finalBossDelayMs } from '../reward-timing.js';
 
 function host(run, actor) {
   ensure(run.host_user_id === actor.user_id, 403, 'NOT_HOST', '방장만 진행할 수 있습니다.');
 }
 
-async function beginAttempt(db, run, stageId) {
+async function beginAttempt(db, run, stageId, allowDraft = false) {
   state(stageId <= 10, 'STAGE_NOT_ACTIVE');
   const stage = await one(db, 'SELECT publish_status FROM stages WHERE id=? FOR SHARE', [stageId]);
-  state(stage?.publish_status === 'ACTIVE', 'STAGE_NOT_ACTIVE');
+  state(stage && (stage.publish_status === 'ACTIVE' || allowDraft), 'STAGE_NOT_ACTIVE');
   const row = await one(db, 'SELECT COALESCE(MAX(attempt_no),0)+1 AS nextNo FROM stage_attempts WHERE run_id=? AND stage_id=?',
     [run.id, stageId]);
   const attemptNo = Number(row.nextNo);
@@ -41,7 +42,7 @@ function retry(args) {
 }
 
 // B가 연출/습득 후 타이머를 마치면 호출한다. attemptId가 다음 스테이지로 두 번 넘어가는 것을 막는다.
-function advanceAfterReward({ runId, attemptId }) {
+function advanceAfterReward({ runId, attemptId, allowDraft = false }) {
   id(attemptId);
   return transaction(async db => {
     const run = await runById(db, runId, true);
@@ -55,15 +56,24 @@ function advanceAfterReward({ runId, attemptId }) {
       EXISTS(SELECT 1 FROM augment_offers WHERE attempt_id=? AND status='PENDING') AS pending`, [attemptId, attemptId]);
     state(Number(pending.pending) === 0, 'REWARD_PENDING');
     // 연출 종료는 실시간 서버가 안다. 저장소에서도 지급 즉시 전투가 넘어가는 경합을 막는다.
-    const early = await one(db, `SELECT id FROM rewards WHERE attempt_id=? AND status='CLAIMED'
-      AND claimed_at > UTC_TIMESTAMP(3) - INTERVAL 2500000 MICROSECOND`, [attemptId]);
-    state(!early, 'ADVANCE_DELAY');
+    const early = attempt.stage_id === 10
+      ? await one(db, `SELECT CEIL(TIMESTAMPDIFF(MICROSECOND, UTC_TIMESTAMP(3),
+          ended_at + INTERVAL ? MICROSECOND) / 1000) AS remainingMs FROM stage_attempts WHERE id=?`,
+        [finalBossDelayMs * 1000, attemptId])
+      : await one(db, `SELECT CEIL(TIMESTAMPDIFF(MICROSECOND, UTC_TIMESTAMP(3),
+          claimed_at + INTERVAL (CASE WHEN kind='CLASS' THEN ? ELSE ? END) MICROSECOND) / 1000) AS remainingMs
+        FROM rewards WHERE attempt_id=? AND status='CLAIMED'`, [classRewardDelayMs * 1000, weaponRewardDelayMs * 1000, attemptId]);
+    if (early?.remainingMs > 0) {
+      const error = new ApiError(409, 'ADVANCE_DELAY', '보상 연출이 진행 중입니다.');
+      error.retryAfterMs = early.remainingMs;
+      throw error;
+    }
     let next;
     if (attempt.stage_id === 10) {
       await query(db, 'UPDATE runs SET ended_at=UTC_TIMESTAMP(3) WHERE id=?', [runId]);
       next = { status: 'COMPLETED', mode: 'PRACTICE', stageId: 10, attemptId: null, version: await bump(db, run, 'COMPLETED') };
     } else {
-      next = await beginAttempt(db, run, attempt.stage_id + 1);
+      next = await beginAttempt(db, run, attempt.stage_id + 1, allowDraft);
     }
     await query(db, 'UPDATE stage_attempts SET advance_body=? WHERE id=?', [JSON.stringify(next), attemptId]);
     return next;

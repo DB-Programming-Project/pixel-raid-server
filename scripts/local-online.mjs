@@ -10,7 +10,7 @@ if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('RAID_L
 const origin = `http://${host}:${port}`;
 const secret = randomBytes(32);
 const server = createGameServer({ secret, origins: [origin] });
-const clientRoot = fileURLToPath(new URL('../../pixel-raid-client/', import.meta.url));
+const clientRoot = process.env.RAID_CLIENT_DIR || fileURLToPath(new URL('../../pixel-raid-client/', import.meta.url));
 server.app.use(express.static(clientRoot, { dotfiles: 'deny' }));
 
 server.http.on('error', error => {

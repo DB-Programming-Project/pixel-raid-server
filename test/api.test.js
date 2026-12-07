@@ -9,6 +9,7 @@ import { io } from 'socket.io-client';
 import { closeApiPool, getApiPool } from '../src/db/pool.js';
 import { one, query } from '../src/db/store.js';
 import { createGameServer } from '../src/server.js';
+import { createMemoryStorage } from '../src/storage.js';
 import { authService } from '../src/services/auth.js';
 import { create, join, setReady, leave } from '../src/services/lobby.js';
 import { start, retry, advanceAfterReward, commitStageClear, commitStageFailure } from '../src/services/progress.js';
@@ -21,7 +22,7 @@ const secret = randomBytes(32).toString('hex');
 const auth = authService({ secret });
 const notifications = [];
 const serverPositions = new Map();
-let game, origin, pool, fixtureDb;
+let game, swaggerGame, origin, pool, fixtureDb;
 const users = [];
 const cmd = (actorId, runId, fields = {}) => ({ actorId, runId, requestId: randomUUID(), ...fields });
 const expectError = (promise, code) => assert.rejects(promise, err => err.code === code);
@@ -40,7 +41,13 @@ before(async () => {
   if (!isolatedMysql) return;
   fixtureDb = mysql.createPool({ socketPath: process.env.DB_SOCKET, user: 'root', database: 'raid_test' });
   pool = getApiPool();
-  game = createGameServer({ secret, origins: ['https://unity.example'], api: { auth, onCommitted: event => notifications.push(event),
+  const storage = createMemoryStorage();
+  storage.findActiveLoginSession = async (userId, tokenHash) => {
+    const row = await one(pool, `SELECT u.nickname FROM users u JOIN auth_sessions s ON s.user_id=u.id
+      WHERE u.id=? AND s.token_hash=? AND s.revoked_at IS NULL AND s.expires_at > UTC_TIMESTAMP(3)`, [userId, tokenHash]);
+    return row ? { userId, nickname: row.nickname } : null;
+  };
+  game = createGameServer({ secret, storage, origins: ['https://unity.example'], api: { auth, onCommitted: event => notifications.push(event),
     getRewardInteraction: ({ actorId, rewardId }) => serverPositions.get(actorId + '/' + rewardId) } });
   game.http.listen(0, '127.0.0.1');
   await once(game.http, 'listening');
@@ -56,13 +63,14 @@ before(async () => {
 });
 after(async () => {
   await game?.close();
+  await swaggerGame?.close();
   if (fixtureDb) await fixtureDb.end();
   await closeApiPool();
 });
 
 test('같은 서버에서 Swagger와 기존 Socket.IO 방 입장이 열려 있다', async t => {
   const server = createGameServer({ secret, api: {} });
-  t.after(() => server.close());
+  swaggerGame = server;
   server.http.listen(0, '127.0.0.1');
   await once(server.http, 'listening');
   const base = 'http://127.0.0.1:' + server.http.address().port;
@@ -144,7 +152,7 @@ mysqlTest('기존 게스트·마스터 보존, JWT 검증과 폐기, 입력·출
   assert.equal((await one(pool, 'SELECT nickname FROM users WHERE login_id IS NULL')).nickname, '기존 게스트');
   const totals = await one(pool, `SELECT (SELECT COUNT(*) FROM stages WHERE publish_status='DRAFT') stages,
     (SELECT COUNT(*) FROM items) items,(SELECT COUNT(*) FROM skills) skills,(SELECT COUNT(*) FROM classes) classes`);
-  assert.deepEqual(Object.values(totals).map(Number), [250,28,40,4]);
+  assert.deepEqual(Object.values(totals).map(Number), [240,28,40,4]);
   const user = users[5];
   const stored = await one(pool, 'SELECT password_hash FROM users WHERE id=?', [user.userId]);
   assert.notEqual(stored.password_hash, 'test-password');
@@ -198,9 +206,12 @@ mysqlTest('4인 동시 입장, 준비, 반복 요청, 동시 보상, 증강, 실
   const outsider = users.find(u => !team.includes(u) && u !== users[5]);
   assert.equal((await http('GET','/runs/' + runId, { token: outsider.accessToken })).status, 403);
   await Promise.all(team.map(u => setReady(cmd(u.userId, runId, { ready: true }))));
+  const activeStages = await query(fixtureDb, "SELECT id FROM stages WHERE publish_status='ACTIVE' ORDER BY id");
+  assert.deepEqual(activeStages.map(stage => Number(stage.id)), [1,2,3,4,5,6,7,8,9,10]);
+  await query(fixtureDb, "UPDATE stages SET publish_status='DRAFT' WHERE id=1");
   await expectError(start(hostCmd()), 'STAGE_NOT_ACTIVE');
   await expectError(start(cmd(team[1].userId, runId)), 'NOT_HOST');
-  await query(fixtureDb, "UPDATE stages SET publish_status='ACTIVE'"); // 테스트용 DB에서만 활성화한다.
+  await query(fixtureDb, "UPDATE stages SET publish_status='ACTIVE' WHERE id=1");
   let attempt = await start(hostCmd());
   const loss = { runId, attemptId: attempt.attemptId, serverResultId: randomUUID() };
   const failed = await commitStageFailure(loss);
@@ -300,8 +311,10 @@ mysqlTest('4인 동시 입장, 준비, 반복 요청, 동시 보상, 증강, 실
     const clearedAttempt = { runId, attemptId: attempt.attemptId };
     if (stage < 10) {
       await expectError(advanceAfterReward(clearedAttempt), 'ADVANCE_DELAY');
-      // 실제 시간 대기 없이 저장소의 2.5초 경계를 통과시킨다.
-      await query(fixtureDb, 'UPDATE rewards SET claimed_at=UTC_TIMESTAMP(3)-INTERVAL 3 SECOND WHERE attempt_id=?', [attempt.attemptId]);
+      await query(fixtureDb, 'UPDATE rewards SET claimed_at=UTC_TIMESTAMP(3)-INTERVAL 7 SECOND WHERE attempt_id=?', [attempt.attemptId]);
+    } else {
+      await expectError(advanceAfterReward(clearedAttempt), 'ADVANCE_DELAY');
+      await query(fixtureDb, 'UPDATE stage_attempts SET ended_at=UTC_TIMESTAMP(3)-INTERVAL 5 SECOND WHERE id=?', [attempt.attemptId]);
     }
     attempt = await advanceAfterReward(clearedAttempt);
     assert.deepEqual(await advanceAfterReward(clearedAttempt), attempt);
@@ -339,10 +352,10 @@ mysqlTest('증강은 Q→E→C를 저장하고 R을 비워 두며 재접속·재
   const { id: playerId } = await one(pool, 'SELECT id FROM run_players WHERE run_id=?', [runId]);
   const learns = [
     { skillId: 101, key: 'Q', stored: 'Q' },
-    { skillId: 102, key: 'E', stored: 'W' },
-    { skillId: 103, key: 'C', stored: 'E' },
+    { skillId: 102, key: 'E', stored: 'E' },
+    { skillId: 103, key: 'C', stored: 'C' },
     { skillId: 109, key: 'R', stored: 'R' },
-    { skillId: 104, key: 'C', stored: 'E', replace: true },
+    { skillId: 104, key: 'C', stored: 'C', replace: true },
   ];
   for (const [index, learn] of learns.entries()) {
     const stageId = (index + 1) * 10;
